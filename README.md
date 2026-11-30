@@ -108,8 +108,8 @@ zoqa <subcommand> --help   # api | archive | monitor | schedule
 zoqa-clone-job --help      # drop-in replacement for openqa-clone-job
 ```
 
-Terms used throughout these docs — **clone**, **asset**, **dependency graph**,
-**deviation** — are defined in **[docs/GLOSSARY.md](docs/GLOSSARY.md)**.
+Terms used throughout these docs (**clone**, **asset**, **dependency graph**,
+**deviation**) are defined in **[docs/GLOSSARY.md](docs/GLOSSARY.md)**.
 
 
 ## Building from source

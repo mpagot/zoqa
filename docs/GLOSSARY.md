@@ -1,17 +1,19 @@
 # zoqa
 
-The vocabulary of `zoqa`, a client for the openQA test infrastructure. These
-terms mean what this project's documentation means by them; where the wider
-openQA project uses a word differently, the entry says so.
+The vocabulary of `zoqa`, a client for the openQA test infrastructure. Each term
+means what it means in this project's documentation, not what openQA's own
+documentation means by it. The `_Avoid_` line lists the words that are not used
+for the concept.
 
 ## Language
 
 ### Server concepts
 
 **Job**:
-One execution of a **scenario**, identified by a numeric ID that `zoqa` takes
-as input or prints as output. A **job** has a lifecycle state and a final
-result, and carries its **job settings** and **assets**.
+One execution of a **scenario**, identified by a numeric ID assigned by the
+server, which appears in some of the API paths `zoqa` sends and in the output it
+prints. A **job** has a lifecycle state and a final result, and carries its
+**job settings** and **assets**.
 _Avoid_: test run, task
 
 **Job setting**:
@@ -30,7 +32,7 @@ _Avoid_: category, project
 **Job template**:
 A server-side definition that combines a product, a test suite and a machine
 into executable jobs; a **scheduled product** expands templates into **jobs**.
-`zoqa` does not manage templates — `schedule` supplies the **job settings**
+`zoqa` does not manage templates: `schedule` supplies the **job settings**
 that templates match on.
 _Avoid_: definition, scenario
 
@@ -55,9 +57,9 @@ _Avoid_: test step, test case
 ### Artifacts
 
 **Asset**:
-A file the server distributes to workers so a **job** can run — installation
-ISOs, disk images, repositories. **Assets** are stored on the server under
-`factory/` and grouped by **asset type**.
+A file the server distributes to workers so a **job** can run, such as
+installation ISOs, disk images or repositories. **Assets** are stored on the
+server under `factory/` and grouped by **asset type**.
 _Avoid_: file, attachment
 
 **Asset type**:
@@ -134,7 +136,8 @@ _Avoid_: copy, duplicate, re-run
 The set of **parent** and **child** jobs reachable from one root job, walked
 breadth-first during cloning. The graph encoded on the clone is a subset:
 parents skipped by `--skip-*` are dropped from the outgoing settings.
-_Avoid_: clone graph, job graph, module graph
+_Avoid_: clone graph, job graph, module graph, WebUI dependency graph (the web
+view of the same relations, not the walked set)
 
 ### Client vocabulary
 
@@ -159,7 +162,7 @@ status of the newest **clone** of a **job** instead of the original. It affects
 _Avoid_: watch, track
 
 **Terminal state**:
-A **job** state from which no further transitions occur — `done` or
+A **job** state from which no further transitions occur: `done` or
 `cancelled`. Monitoring ends when every job is in a **terminal state**; the
 final result then decides the exit code.
 _Avoid_: finished, completed, final state
