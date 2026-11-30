@@ -41,14 +41,9 @@ for arg in "$@"; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$SCRIPT_DIR"
-while [[ "$ROOT" != "/" && ! -f "$ROOT/build.zig" ]]; do
-	ROOT="$(dirname "$ROOT")"
-done
-if [[ ! -f "$ROOT/build.zig" ]]; then
-	echo "error: could not find project root (no build.zig found)" >&2
-	exit 1
-fi
+# shellcheck source=SCRIPTDIR/lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+require_root "$SCRIPT_DIR"
 
 AFL_SRC="${AFL_DIR:-$ROOT/vendor/aflplusplus}"
 # AFL++'s own build runs afl-cc/afl-showmap, which warn about any unknown

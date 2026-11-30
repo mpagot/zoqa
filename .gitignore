@@ -17,6 +17,7 @@ openQAclient-afl
 
 # Coverage
 coverage/
+tests/fuzz/coverage_report.txt
 
 # Temporary files and session logs
 *.tmp

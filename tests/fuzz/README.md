@@ -11,7 +11,7 @@ in Persistent Mode with LLVM instrumentation.
 | `zoqa-fuzz-request` | `fuzz_request.zig` | `corpus_request/` | `cli.dict` | CLI args + `buildRequest` + `parseLinkHeader` + JSON (`src/main.zig`, `src/http_client.zig`) |
 | `zoqa-fuzz-execute` | `fuzz_execute.zig` | `corpus_execute/` | - | Full pipeline: auth + retry + gzip + `openQAReq` (`src/http_client.zig`, `src/auth.zig`). Input uses 5 sections: credentials/path, method/params, ctrl-byte/status/body, optional gzip bytes, optional Link header value. ctrl-byte bits 0–6 control fail_attempts, gzip, Link header, structured content_type fallback, ReadFailed injection, and Accept-header pre-presence. |
 | `zoqa-fuzz-schedule` | `fuzz_schedule.zig` | `corpus_schedule/` | - | Sync and async paths of `runSchedule` (`extractJobIds`, `checkFailedEntries`, `asyncPollAndMonitor`) plus `runMonitor`/`checkJobStatus` (`src/schedule.zig`, `src/monitor.zig`). The option byte enables monitor, HTTP 500, retries and credentials. Input is `\x00`-separated sections: scripted POST/poll bodies, then a fallback body. Schedule output goes to a null `output_writer` (AFL++ stability fix, commit `c7a6bc1`). **Known issues:** a fallback body without a terminal `state` makes `runMonitor` poll forever (hangs), and `runMonitor` still writes to the real stdout (lower stability). See `TODO_FUZZ_HANG_SCHEDULE.md`. |
-| `zoqa-fuzz-clone-job` | `fuzz_clone_job.zig` | `corpus_clone_job/` | `clone_job.dict` | Clone-job dependency graph algorithm: `DependencyWalker` (BFS with feed cap), `assignExistingDeps`, `applySettings`, `buildPostBody`, `formatOutput`/`formatBadgeOutput`/`formatJsonOutput`/`formatExportCommand`, `appendRepeatSuffix`, `injectReproduceSettings`, `extractAssets`, `isAssetGeneratedByClonedJobs`, `shouldSkipUefiVarsAsset`, `collectRepoUrls` (`src/clone_job.zig`). Input is `\n---\n`-separated sections: jobs JSON array, override lines, 3 control bytes, optional server JSON (`ids`/`vars`). Control byte 0 bits 0–6 select skip_deps, skip_chained_deps, clone_children, parental_inheritance, reproduce, repeat, check_repos; byte 1 is max_depth (0xFF = null); byte 2 is repeat count (&0x03)+2. |
+| `zoqa-fuzz-clone_job` | `fuzz_clone_job.zig` | `corpus_clone_job/` | `clone_job.dict` | Clone-job dependency graph algorithm: `DependencyWalker` (BFS with feed cap), `assignExistingDeps`, `applySettings`, `buildPostBody`, `formatOutput`/`formatBadgeOutput`/`formatJsonOutput`/`formatExportCommand`, `appendRepeatSuffix`, `injectReproduceSettings`, `extractAssets`, `isAssetGeneratedByClonedJobs`, `shouldSkipUefiVarsAsset`, `collectRepoUrls` (`src/clone_job.zig`). Input is `\n---\n`-separated sections: jobs JSON array, override lines, 3 control bytes, optional server JSON (`ids`/`vars`). Control byte 0 bits 0–6 select skip_deps, skip_chained_deps, clone_children, parental_inheritance, reproduce, repeat, check_repos; byte 1 is max_depth (0xFF = null); byte 2 is repeat count (&0x03)+2. |
 
 ## Setup
 
@@ -24,7 +24,12 @@ is not checked into the repository, so you must clone it yourself after cloning
 AFL++'s LLVM mode requires `llvm-config`, `clang`, and `lld` matching the **same LLVM major version** that Zig uses.
 
 > [!IMPORTANT]
-> **LLVM Version Parity Requirement:** Zig emits LLVM bitcode using its bundled LLVM library (`zig cc --version | head -n 1`, e.g., LLVM 20 for Zig 0.15.2). `afl-cc` then parses and instruments that bitcode using the host's LLVM installation. If host LLVM and Zig LLVM major versions mismatch (for instance, an LLVM 23 `afl-cc` reading LLVM 20 bitcode), bitcode instructions can be silently corrupted—such as unsigned integer range comparisons being miscompiled into impossible checks, triggering false `@intCast` panics.
+> **LLVM Version Parity Requirement:** Zig emits LLVM bitcode using its bundled LLVM library
+> (`zig cc --version | head -n 1`, e.g., LLVM 20 for Zig 0.15.2).
+> `afl-cc` then parses and instruments that bitcode using the host's LLVM installation.
+> If host LLVM and Zig LLVM major versions mismatch (for instance, an LLVM 23 `afl-cc` reading LLVM 20 bitcode),
+> bitcode instructions can be silently corrupted (e.g. unsigned integer range comparisons
+> being miscompiled into impossible checks, triggering false `@intCast` panics).
 
 Check the bundled LLVM major version:
 ```sh
@@ -58,7 +63,7 @@ git clone https://github.com/AFLplusplus/AFLplusplus vendor/aflplusplus
 ```
 
 This checks out the default (`stable`) branch. The clone is a one-time step;
-subsequent updates can be done with `git pull` or `make fuzz-afl-build UPDATE=--update`.
+subsequent updates can be done with `git pull` or `make fuzz-afl-build UPDATE=1`.
 
 ### 3. Build AFL++
 
@@ -72,7 +77,7 @@ make fuzz-afl-build
 ./tests/fuzz/build_afl.sh
 
 # To update the git repo and submodules before building:
-make fuzz-afl-build UPDATE=--update
+make fuzz-afl-build UPDATE=1
 # or: ./tests/fuzz/build_afl.sh --update
 ```
 
@@ -94,7 +99,7 @@ to look for are:
 
 ### 4. Build the instrumented binaries
 
-There are two build modes. **PcGuard is the recommended default** — it is
+There are two build modes. **PcGuard is the recommended default**:
 faster (~32% more exec/s in our benchmarks), requires no LLVM version match,
 and is immune to the bitcode miscompilation bug. Use the bitcode path only
 if you need AFL++-specific LLVM passes (laf-intel, split-compares) that
@@ -117,6 +122,10 @@ make fuzz-build
 # Or directly:
 ./tests/fuzz/build.sh
 # Produces all the test binaries in zig-out/
+
+# Build only specific targets (valid names: `zig build list-fuzzy-harnesses`)
+make fuzz-build TARGETS=config
+make fuzz-build-pcguard TARGETS="config request"
 ```
 
 To bypass the version check in an emergency, set `ZOQA_FUZZ_ALLOW_LLVM_MISMATCH=1`:
@@ -155,8 +164,8 @@ make fuzz-build-pcguard CMPLOG=1
 
 # Example afl-fuzz invocation with CmpLog:
 vendor/aflplusplus/afl-fuzz -M -i corpus_clone_job_min/ \
-  -c ./zig-out/bin/zoqa-fuzz-clone-job-cmplog \
-  -o out_clone_job -- ./zig-out/bin/zoqa-fuzz-clone-job
+  -c ./zig-out/zoqa-fuzz-clone_job-cmplog \
+  -o out_clone_job -- ./zig-out/zoqa-fuzz-clone_job
 ```
 
 | | Bitcode (default) | Pcguard |
@@ -197,7 +206,9 @@ Use `cmin.sh` to run `afl-cmin` for all targets or a named subset:
 
 ### Run a fuzzer
 
-Use `run.sh` to launch exactly one target:
+Use `run.sh` to launch exactly one target. It never builds - the binary
+must already exist (`./tests/fuzz/build.sh <target>` or
+`make fuzz-build TARGETS=<target>`):
 
 ```sh
 # Fresh run (requires corpus_<target>_min/ to be non-empty)
@@ -205,6 +216,10 @@ Use `run.sh` to launch exactly one target:
 
 # Resume a prior campaign
 ./tests/fuzz/run.sh config --continue
+
+# Or via the Makefile:
+make fuzz-run TARGET=config
+make fuzz-run TARGET=config CONTINUE=1
 ```
 
 The script sets `AFL_SKIP_CPUFREQ=1` and `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1`
@@ -240,8 +255,9 @@ each file individually minimised by `afl-tmin`.
 The script performs five steps per target: corpus distillation (`afl-cmin`),
 individual file minimisation (`afl-tmin`), backup of the old corpus, promotion
 of the distilled corpus, and regeneration of `corpus_<target>_min/` via
-`cmin.sh`. See [Helper Scripts](#distillsh--distill-and-promote-the-queue)
-for full details.
+`cmin.sh`. Full options are documented in the
+[Corpus Distillation & Seed Promotion](#5-corpus-distillation--seed-promotion)
+section below.
 
 ### Crash Triage
 
@@ -444,11 +460,20 @@ table and reports 0% coverage (see
 and ensure DWARF 4 compatibility. Once kcov ships Linux DWARF 5 support, this
 workaround can be removed.
 
-The coverage targets live in `build.zig` behind the `-Dcoverage` flag (moved
-from the former `tests/fuzz/cov_build.zig`). Each target compiles a
-`zoqa-cov-<name>` executable from `cov_harness_<name>.zig`, runs every seed in
-`corpus_<name>/` through kcov, and installs the merged report to
-`zig-out/coverage/<name>/`.
+Both pipelines share the same shape - `build.sh` builds, `run.sh` runs, and
+the pipeline is a flag:
+
+```
+fuzz:      build.sh <t>          -> cmin.sh <t> -> run.sh <t>          -> distill.sh <t>
+coverage:  build.sh --cov [t...] ->                  run.sh --cov [t...]
+```
+
+The coverage targets live in `build.zig` behind the `-Dcoverage` flag. Each
+target compiles a `zoqa-cov-<name>` executable from
+`cov_harness_<name>.zig` and installs it to `zig-out/`. Running kcov over
+`corpus_<name>/` is done by `run.sh --cov`: one kcov invocation per target,
+with the harness reading the whole corpus directory in a single process.
+Reports land in `zig-out/coverage/<name>/`.
 
 ### Install kcov
 
@@ -459,56 +484,100 @@ sudo zypper install kcov
 
 ### Run coverage
 
-The easiest way to build, run, and analyse coverage in one step is the
-`coverage.sh` wrapper (see [Helper Scripts](#coveragesh--build-run-and-analyse-coverage)):
+`build.sh --cov` builds the coverage executables; `run.sh --cov` runs kcov
+and analyses the results. Neither script does both: `run.sh` never builds,
+and fails immediately if a requested `zig-out/zoqa-cov-<target>` is missing.
 
 ```sh
 # Build + run kcov + print analysis for all targets
-./tests/fuzz/coverage.sh
+./tests/fuzz/build.sh --cov
+./tests/fuzz/run.sh --cov
 
 # Or via the Makefile:
+make fuzz-cov-build
 make fuzz-cov
 
-# Analyse existing coverage data without rebuilding
-./tests/fuzz/coverage.sh --skip-build
-make fuzz-cov SKIP_BUILD=1
+# Re-analyse existing coverage data without running kcov
+./tests/fuzz/run.sh --cov --report-only
+make fuzz-cov REPORT_ONLY=1
 
 # Run only specific targets
-./tests/fuzz/coverage.sh config request
+./tests/fuzz/build.sh --cov config request
+./tests/fuzz/run.sh --cov config request
 make fuzz-cov TARGETS="config request"
 
-# Compile the coverage executables only (no kcov run, no kcov required)
-./tests/fuzz/coverage.sh --build-only
-make fuzz-cov-build
+# Run the kcov phase with targets in parallel (serial by default)
+./tests/fuzz/run.sh --cov --parallel
+make fuzz-cov PARALLEL=1
 ```
 
-The underlying `zig build` commands can also be invoked directly:
+The underlying `zig build` commands can also be invoked directly.
+These steps are **build-only**; they compile and install the
+`zoqa-cov-<name>` binaries but do not run kcov:
 
 ```sh
-# Coverage for a single target (seeds from corpus_config/)
+# Build + install a single coverage binary
 zig build -Dcoverage coverage-config
 
-# Coverage for all targets
-zig build -Dcoverage coverage
+# Build + install all five coverage binaries
+zig build -Dcoverage
 
-# Open the report
+# Open the report (after running run.sh --cov)
 xdg-open zig-out/coverage/config/index.html
 ```
 
 Reports are written to `zig-out/coverage/{config,request,execute,schedule,clone_job}/`.
 
+If you used the old `coverage.sh` (removed 2026-11-30), the mapping is:
+
+| Old | New |
+|---|---|
+| `coverage.sh` | `./tests/fuzz/build.sh --cov && ./tests/fuzz/run.sh --cov` |
+| `coverage.sh config request` | `./tests/fuzz/build.sh --cov config request && ./tests/fuzz/run.sh --cov config request` |
+| `coverage.sh --skip-build` | `./tests/fuzz/run.sh --cov --report-only` |
+| `coverage.sh --build-only` | `./tests/fuzz/build.sh --cov` |
+| `coverage.sh --parallel` | `./tests/fuzz/build.sh --cov && ./tests/fuzz/run.sh --cov --parallel` |
+
 ### How it works
 
-`build.zig` (`setupCoverage`/`addCoverageTarget`) enumerates every seed file
-in `corpus_<name>/` at build-graph construction time and generates one `kcov`
-invocation per seed. The first invocation passes `--clean` to reset any stale
-report; subsequent invocations merge into the same output directory. All
-invocations are chained serially so kcov never runs concurrently (concurrent
-kcov runs corrupt the merged output).
+Two phases, in two scripts:
+
+1. **Build** (`build.sh --cov`): a single `zig build -Dcoverage
+   [coverage-<name> ...]` compiles and installs the `zoqa-cov-<name>`
+   binaries (bare `-Dcoverage` builds all five). No AFL++ requirement.
+2. **Run** (`run.sh --cov`): one `kcov` invocation per target. The harness
+   takes the whole `corpus_<name>/` directory as its argument and processes
+   every seed in a single process (sorted order, dot-files skipped), so no
+   report merging is needed. The output directory is wiped before each run,
+   so reports always reflect the current seeds. Targets run serially by
+   default; pass `--parallel` (`make fuzz-cov PARALLEL=1`) to run them
+   concurrently: safe because each target writes to its own output
+   directory. The jq-based report (per-target summary, per-file breakdown,
+   cross-target aggregation, uncovered and partially covered lines) is
+   printed to stdout and saved to `tests/fuzz/coverage_report.txt`.
+
+A missing or empty `corpus_<name>/` fails that target with a clear error
+while the other selected targets still produce reports; the overall exit code
+is non-zero if any target failed.
+
+**Report semantics - read before comparing numbers:**
+
+- **Persistent-mode semantics.** Like AFL persistent mode, the harness keeps
+  state between seeds within one process (`zig_fuzz_init()` runs once).
+  Results are deterministic for a given corpus (sorted seed order) but not
+  directly comparable to the old per-seed numbers: a line can be hit only
+  because an earlier seed left state behind.
+- **Zero-hit files stay in the totals.** kcov lists every linked module
+  matching `--include-path`, even modules the target never exercises
+  (e.g. `clone_job` links `auth.zig`, `config.zig` and `http_client.zig` at
+  0%). They are deliberately *not* filtered out of the per-target COVERED /
+  TOTAL sums: filtering would hide real regressions (if `request` ever
+  stopped exercising `arg_match.zig`, the target total would stay green while
+  the file went to 0%).
 
 **kcov 43 argument order:** kcov v43 stopped parsing options at the first
 positional argument (upstream PR #415), so every kcov flag - including
 `--include-path=<abs>/src/` - must come *before* the output directory. A flag
 placed after the output directory is treated as the binary to run and fails
-with `Can't find or open --include-...`. The build script emits the flags in
-the correct order; do not reorder them when editing the kcov step.
+with `Can't find or open --include-...`. `run.sh` emits the flags in the
+correct order; do not reorder them when editing the kcov invocation.

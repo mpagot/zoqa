@@ -1,5 +1,58 @@
 const std = @import("std");
 
+/// One fuzz/coverage target. This table is the single source of truth for
+/// the target names; shell scripts discover them via `zig build list-fuzzy-harnesses`.
+///
+/// All paths are derived by convention from `name`:
+///   fuzz harness      tests/fuzz/fuzz_<name>.zig
+///   coverage harness  tests/fuzz/cov_harness_<name>.zig
+///   fuzz binary       zoqa-fuzz-<name>
+///   coverage binary   zoqa-cov-<name>
+///   corpus directory  tests/fuzz/corpus_<name>/  (used by scripts only)
+const FuzzTarget = struct {
+    name: []const u8,
+    /// The request harnesses import src/main.zig as the "main" module.
+    needs_main: bool = false,
+};
+
+const fuzz_targets = [_]FuzzTarget{
+    .{ .name = "config" },
+    .{ .name = "request", .needs_main = true },
+    .{ .name = "execute" },
+    .{ .name = "schedule" },
+    .{ .name = "clone_job" },
+};
+
+/// Registers the `list-fuzzy-harnesses` step, which prints every target name, one
+/// per line, to stdout. Registered unconditionally (no -Dfuzz/-Dcoverage,
+/// no external tools required) so scripts can read the target list cheaply
+/// at any time.
+fn registerListTargetsStep(b: *std.Build) void {
+    const Tls = @TypeOf(b.install_tls);
+    const tls = b.allocator.create(Tls) catch @panic("OOM");
+    tls.* = .{
+        .step = .init(.{
+            .id = .custom,
+            .name = "list-fuzzy-harnesses",
+            .owner = b,
+            .makeFn = listTargetsMake,
+        }),
+        .description = b.dupe("Print the fuzz/coverage target names, one per line"),
+    };
+    b.top_level_steps.put(b.allocator, "list-fuzzy-harnesses", tls) catch @panic("OOM");
+}
+
+fn listTargetsMake(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
+    _ = step;
+    _ = options;
+    var buf: [1024]u8 = undefined;
+    var stdout = std.fs.File.stdout().writer(&buf);
+    for (fuzz_targets) |t| {
+        try stdout.interface.print("{s}\n", .{t.name});
+    }
+    try stdout.interface.flush();
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -132,6 +185,9 @@ pub fn build(b: *std.Build) void {
     const docs_step = b.step("docs", "Generate API documentation (output: zig-out/docs/)");
     docs_step.dependOn(&install_docs.step);
 
+    // Target registry: always available, no dependencies required.
+    registerListTargetsStep(b);
+
     if (b.option(bool, "fuzz", "enable building tooling for fuzz testing") orelse false) {
         const pcguard = b.option(bool, "fuzz_pcguard", "use Zig trace-pc-guard instrumentation instead of afl-cc bitcode passes (no LLVM version match required)") orelse false;
         const cmplog = b.option(bool, "fuzz_cmplog", "also build -cmplog variants (requires -Dfuzz_pcguard)") orelse false;
@@ -154,11 +210,11 @@ fn addFuzzBinary(
     name: []const u8,
     src: []const u8,
     imports: []const std.Build.Module.Import,
-) void {
+) []*std.Build.Step {
     if (pcguard) {
-        addFuzzBinaryPcGuard(b, target, afl_dir, name, src, imports, cmplog);
+        return addFuzzBinaryPcGuard(b, target, afl_dir, name, src, imports, cmplog);
     } else {
-        addFuzzBinaryBitcode(b, afl, target, optimize, name, src, imports);
+        return addFuzzBinaryBitcode(b, afl, target, optimize, name, src, imports);
     }
 }
 
@@ -173,7 +229,7 @@ fn addFuzzBinaryBitcode(
     name: []const u8,
     src: []const u8,
     imports: []const std.Build.Module.Import,
-) void {
+) []*std.Build.Step {
     const obj = b.addObject(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -197,9 +253,16 @@ fn addFuzzBinaryBitcode(
     // built against a different LLVM major version than Zig bundles, the
     // bitcode can be silently miscompiled (see conductor/plan-fuzz-llvm-bitcode-mismatch.md).
     // Use -Dfuzz_pcguard to avoid this entirely.
+    //
+    // addInstrumentedExe only returns null in the build-AFL++-from-source
+    // branch (use_system_afl = false); with the system AFL++ on PATH it
+    // always produces a binary.
+    const installs = b.allocator.alloc(*std.Build.Step, 1) catch @panic("OOM");
     if (afl.addInstrumentedExe(b, target, optimize, null, true, obj, &.{"-lm"})) |afl_exe| {
-        b.getInstallStep().dependOn(&b.addInstallFile(afl_exe, name).step);
+        installs[0] = &b.addInstallFile(afl_exe, name).step;
+        return installs[0..1];
     }
+    return installs[0..0];
 }
 
 /// Option T path: Zig's own LLVM compiles AND instruments (trace-pc-guard).
@@ -213,7 +276,10 @@ fn addFuzzBinaryPcGuard(
     src: []const u8,
     imports: []const std.Build.Module.Import,
     cmplog: bool,
-) void {
+) []*std.Build.Step {
+    const installs = b.allocator.alloc(*std.Build.Step, 2) catch @panic("OOM");
+    var count: usize = 0;
+
     // afl.c comes from the afl_kit Zig package (fixed in cache);
     // afl-compiler-rt.o comes from the AFL++ build (configurable via AFL_DIR).
     const afl_kit_dep = b.lazyDependency("afl_kit", .{}) orelse @panic("afl_kit not available");
@@ -255,7 +321,8 @@ fn addFuzzBinaryPcGuard(
     exe.linkSystemLibrary("m");
     exe.linkSystemLibrary("dl");
     const install = b.addInstallFile(exe.getEmittedBin(), name);
-    b.getInstallStep().dependOn(&install.step);
+    installs[count] = &install.step;
+    count += 1;
 
     if (cmplog) {
         const cmp_name = b.fmt("{s}-cmplog", .{name});
@@ -292,8 +359,10 @@ fn addFuzzBinaryPcGuard(
         cmp_exe.linkSystemLibrary("m");
         cmp_exe.linkSystemLibrary("dl");
         const cmp_install = b.addInstallFile(cmp_exe.getEmittedBin(), cmp_name);
-        b.getInstallStep().dependOn(&cmp_install.step);
+        installs[count] = &cmp_install.step;
+        count += 1;
     }
+    return installs[0..count];
 }
 
 fn setupFuzzing(
@@ -312,14 +381,16 @@ fn setupFuzzing(
 
     // Build a module for src/main.zig so fuzz_request can import it as "main".
     // It depends on the library module for config/http_client access.
+    // Uses the requested build target (not the native one) so cross builds
+    // stay consistent with the harness objects.
     const arg_match_mod = b.createModule(.{
         .root_source_file = b.path("src/arg_match.zig"),
-        .target = b.resolveTargetQuery(.{}),
+        .target = target,
         .optimize = .Debug,
     });
     const cli_env_mod = b.createModule(.{
         .root_source_file = b.path("src/cli_env.zig"),
-        .target = b.resolveTargetQuery(.{}),
+        .target = target,
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "zoqa", .module = lib_mod },
@@ -327,7 +398,7 @@ fn setupFuzzing(
     });
     const main_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
-        .target = b.resolveTargetQuery(.{}),
+        .target = target,
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "zoqa", .module = lib_mod },
@@ -336,43 +407,47 @@ fn setupFuzzing(
         },
     });
 
-    // zoqa-fuzz-config: INI parser + resolveHost (all 7 branches)
-    addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, "zoqa-fuzz-config", "tests/fuzz/fuzz_config.zig", &.{
-        .{ .name = "zoqa", .module = lib_mod },
-    });
-
-    // zoqa-fuzz-request: CLI arg parser + buildRequest + parseLinkHeader + JSON
-    addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, "zoqa-fuzz-request", "tests/fuzz/fuzz_request.zig", &.{
-        .{ .name = "main", .module = main_mod },
-        .{ .name = "zoqa", .module = lib_mod },
-    });
-
-    // zoqa-fuzz-execute: full execute pipeline: auth + retry + gzip + openQAReq
-    addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, "zoqa-fuzz-execute", "tests/fuzz/fuzz_execute.zig", &.{
-        .{ .name = "zoqa", .module = lib_mod },
-    });
-
-    // zoqa-fuzz-schedule: runSchedule sync + async paths and runMonitor
-    // (see the corpus format in tests/fuzz/fuzz_schedule.zig).
-    addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, "zoqa-fuzz-schedule", "tests/fuzz/fuzz_schedule.zig", &.{
-        .{ .name = "zoqa", .module = lib_mod },
-    });
-
-    // zoqa-fuzz-clone-job: clone-job dependency graph algorithm
-    // (see the corpus format in tests/fuzz/fuzz_clone_job.zig).
-    addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, "zoqa-fuzz-clone-job", "tests/fuzz/fuzz_clone_job.zig", &.{
-        .{ .name = "zoqa", .module = lib_mod },
-    });
+    // What each target exercises (see tests/fuzz/README.md):
+    //   config    - INI parser + resolveHost (all 7 branches)
+    //   request   - CLI arg parser + buildRequest + parseLinkHeader + JSON
+    //   execute   - full execute pipeline: auth + retry + gzip + openQAReq
+    //   schedule  - runSchedule sync + async paths and runMonitor
+    //   clone_job - clone-job dependency graph algorithm
+    for (fuzz_targets) |t| {
+        const name = b.fmt("zoqa-fuzz-{s}", .{t.name});
+        const src = b.fmt("tests/fuzz/fuzz_{s}.zig", .{t.name});
+        const imports = if (t.needs_main)
+            &[_]std.Build.Module.Import{
+                .{ .name = "main", .module = main_mod },
+                .{ .name = "zoqa", .module = lib_mod },
+            }
+        else
+            &[_]std.Build.Module.Import{
+                .{ .name = "zoqa", .module = lib_mod },
+            };
+        const installs = addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, name, src, imports);
+        // Per-target step: `zig build -Dfuzz fuzz-<name>` builds and
+        // installs a single binary (base + -cmplog for pcguard). The
+        // default install step keeps building all of them, so a bare
+        // `zig build -Dfuzz` is unchanged.
+        const step = b.step(b.fmt("fuzz-{s}", .{t.name}), b.fmt("Build and install zoqa-fuzz-{s}", .{t.name}));
+        for (installs) |install_step| {
+            step.dependOn(install_step);
+            b.getInstallStep().dependOn(install_step);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // kcov coverage targets
 // ---------------------------------------------------------------------------
 //
-// Builds non-instrumented (plain Debug) executables from the coverage
-// harnesses and wires kcov steps so `zig build -Dcoverage coverage-<name>`
-// runs all corpus seeds through the harness under kcov and writes an
-// HTML+JSON report to zig-out/coverage/<name>/.
+// Builds non-instrumented executables from the coverage harnesses and
+// installs them as zig-out/zoqa-cov-<name>. Running kcov over the corpora
+// is done by tests/fuzz/run.sh --cov (one kcov invocation per target, the
+// harness reads the whole corpus directory in a single process), which
+// keeps the build graph static and free of configure-time filesystem
+// scans. Reports land in zig-out/coverage/<name>/.
 //
 // use_llvm = true is required: kcov v42/43 reads .debug_line to build an
 // (address → source line) map. The self-hosted backend emits DWARF 5 which
@@ -382,13 +457,6 @@ fn setupFuzzing(
 //
 // link_libc = true + .linkage = .dynamic: kcov instruments via LD_PRELOAD,
 // which only works on dynamically linked executables.
-
-const CoverageTargetOptions = struct {
-    name: []const u8,
-    harness: []const u8,
-    imports: []const std.Build.Module.Import,
-    corpus: []const u8,
-};
 
 fn setupCoverage(
     b: *std.Build,
@@ -425,163 +493,42 @@ fn setupCoverage(
         },
     });
 
-    const coverage_step = b.step("coverage", "Run kcov coverage over all corpora");
+    // Same five targets as the fuzz pipeline; what each covers is documented
+    // in tests/fuzz/README.md. Harnesses and corpora follow the
+    // cov_harness_<name>.zig / corpus_<name>/ conventions.
+    for (fuzz_targets) |t| {
+        const exe_name = b.fmt("zoqa-cov-{s}", .{t.name});
+        const harness = b.fmt("tests/fuzz/cov_harness_{s}.zig", .{t.name});
+        const imports = if (t.needs_main)
+            &[_]std.Build.Module.Import{
+                .{ .name = "main", .module = main_mod },
+                .{ .name = "zoqa", .module = lib_mod },
+            }
+        else
+            &[_]std.Build.Module.Import{
+                .{ .name = "zoqa", .module = lib_mod },
+            };
 
-    addCoverageTarget(b, target, optimize, coverage_step, .{
-        .name = "config",
-        .harness = "tests/fuzz/cov_harness_config.zig",
-        .imports = &.{
-            .{ .name = "zoqa", .module = lib_mod },
-        },
-        .corpus = "tests/fuzz/corpus_config",
-    });
+        const exe = b.addExecutable(.{
+            .name = exe_name,
+            .linkage = .dynamic,
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(harness),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = imports,
+            }),
+        });
 
-    addCoverageTarget(b, target, optimize, coverage_step, .{
-        .name = "request",
-        .harness = "tests/fuzz/cov_harness_request.zig",
-        .imports = &.{
-            .{ .name = "main", .module = main_mod },
-            .{ .name = "zoqa", .module = lib_mod },
-        },
-        .corpus = "tests/fuzz/corpus_request",
-    });
-
-    addCoverageTarget(b, target, optimize, coverage_step, .{
-        .name = "execute",
-        .harness = "tests/fuzz/cov_harness_execute.zig",
-        .imports = &.{
-            .{ .name = "zoqa", .module = lib_mod },
-        },
-        .corpus = "tests/fuzz/corpus_execute",
-    });
-
-    // schedule: runSchedule sync + async paths and runMonitor.
-    addCoverageTarget(b, target, optimize, coverage_step, .{
-        .name = "schedule",
-        .harness = "tests/fuzz/cov_harness_schedule.zig",
-        .imports = &.{
-            .{ .name = "zoqa", .module = lib_mod },
-        },
-        .corpus = "tests/fuzz/corpus_schedule",
-    });
-
-    // clone_job: clone-job dependency graph algorithm (I/O-free library).
-    addCoverageTarget(b, target, optimize, coverage_step, .{
-        .name = "clone_job",
-        .harness = "tests/fuzz/cov_harness_clone_job.zig",
-        .imports = &.{
-            .{ .name = "zoqa", .module = lib_mod },
-        },
-        .corpus = "tests/fuzz/corpus_clone_job",
-    });
-}
-
-fn addCoverageTarget(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    coverage_step: *std.Build.Step,
-    opts: CoverageTargetOptions,
-) void {
-    const exe_name = b.fmt("zoqa-cov-{s}", .{opts.name});
-
-    const exe = b.addExecutable(.{
-        .name = exe_name,
-        .linkage = .dynamic,
-        .use_llvm = true,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(opts.harness),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = opts.imports,
-        }),
-    });
-
-    // Compile-only step: builds the coverage executable without running kcov.
-    // Useful for CI syntax checks and for debugging the harness in isolation.
-    // Registered before the corpus checks so it exists even without seeds.
-    const build_only_name = b.fmt("coverage-{s}-build", .{opts.name});
-    const build_only = b.step(build_only_name, b.fmt("Build zoqa-cov-{s} without running kcov", .{opts.name}));
-    build_only.dependOn(&exe.step);
-
-    const corpus_path = b.path(opts.corpus).getPath(b);
-
-    var seed_paths: std.ArrayList([]const u8) = .{};
-    defer seed_paths.deinit(b.allocator);
-
-    var corpus_dir = std.fs.cwd().openDir(corpus_path, .{ .iterate = true }) catch {
-        std.debug.print(
-            "coverage: warning: corpus directory '{s}' not found — " ++
-                "skipping coverage target '{s}'\n",
-            .{ corpus_path, opts.name },
-        );
-        return;
-    };
-    defer corpus_dir.close();
-
-    var dir_it = corpus_dir.iterate();
-    while (dir_it.next() catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const abs = std.fs.path.join(b.allocator, &.{ corpus_path, entry.name }) catch continue;
-        seed_paths.append(b.allocator, abs) catch continue;
+        const install = b.addInstallFile(exe.getEmittedBin(), exe_name);
+        // Per-target step: `zig build -Dcoverage coverage-<name>` builds and
+        // installs a single binary (no kcov run). The default install step
+        // keeps building all of them, so a bare `zig build -Dcoverage` is
+        // the build-all form.
+        const step = b.step(b.fmt("coverage-{s}", .{t.name}), b.fmt("Build and install zoqa-cov-{s}", .{t.name}));
+        step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
     }
-
-    if (seed_paths.items.len == 0) {
-        std.debug.print(
-            "coverage: warning: corpus directory '{s}' is empty — " ++
-                "skipping coverage target '{s}'\n",
-            .{ corpus_path, opts.name },
-        );
-        return;
-    }
-
-    var prev_step: ?*std.Build.Step = null;
-    var out_dir_lazy: ?std.Build.LazyPath = null;
-
-    // kcov 43 stops option parsing at the first positional argument
-    // (getopt_long in POSIX mode, PR #415), so every kcov option must come
-    // before the output directory. --include-path takes a directory and
-    // filters the report to src/ only.
-    // The path is resolved from the build root, not the cwd: `zig build` run
-    // from a subdirectory keeps that subdirectory as cwd.
-    const include_arg = b.fmt("--include-path={s}/", .{b.pathFromRoot("src")});
-
-    for (seed_paths.items, 0..) |seed_abs, i| {
-        const kcov_run = b.addSystemCommand(&.{"kcov"});
-
-        kcov_run.addArg(include_arg);
-
-        if (i == 0) {
-            kcov_run.addArg("--clean");
-            out_dir_lazy = kcov_run.addOutputDirectoryArg(
-                b.fmt("coverage-{s}", .{opts.name}),
-            );
-        } else {
-            kcov_run.addDirectoryArg(out_dir_lazy.?);
-        }
-
-        kcov_run.addArtifactArg(exe);
-        kcov_run.addArg(seed_abs);
-
-        if (prev_step) |ps| kcov_run.step.dependOn(ps);
-        prev_step = &kcov_run.step;
-    }
-
-    const install = b.addInstallDirectory(.{
-        .source_dir = out_dir_lazy.?,
-        .install_dir = .{ .custom = "coverage" },
-        .install_subdir = opts.name,
-    });
-    if (prev_step) |ps| install.step.dependOn(ps);
-
-    const step_name = b.fmt("coverage-{s}", .{opts.name});
-    const step_desc = b.fmt(
-        "Run kcov over corpus_{s}/ and write report to zig-out/coverage/{s}/",
-        .{ opts.name, opts.name },
-    );
-    const named_step = b.step(step_name, step_desc);
-    named_step.dependOn(&install.step);
-
-    coverage_step.dependOn(&install.step);
 }
