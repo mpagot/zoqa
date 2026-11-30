@@ -13,8 +13,8 @@ const std = @import("std");
 ///   coverage binary   zoqa-cov-<name>
 ///   corpus directory  tests/fuzz/corpus_<name>/  (used by scripts only)
 fn readFuzzTargets(b: *std.Build) anyerror![]const []const u8 {
-    const raw = try std.fs.cwd().readFileAlloc(b.allocator, "tests/fuzz/targets.txt", 64 * 1024);
-    var names: std.ArrayListUnmanaged([]const u8) = .{};
+    const raw = try std.Io.Dir.cwd().readFileAlloc(b.graph.io, "tests/fuzz/targets.txt", b.allocator, .limited(64 * 1024));
+    var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(b.allocator);
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
@@ -101,9 +101,8 @@ pub fn build(b: *std.Build) anyerror!void {
     // Run step
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
+
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
@@ -174,7 +173,7 @@ fn addFuzzBinary(
     b: *std.Build,
     afl: anytype,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     pcguard: bool,
     cmplog: bool,
     afl_dir: []const u8,
@@ -196,7 +195,7 @@ fn addFuzzBinaryBitcode(
     b: *std.Build,
     afl: anytype,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     name: []const u8,
     src: []const u8,
     imports: []const std.Build.Module.Import,
@@ -257,7 +256,9 @@ fn addFuzzBinaryPcGuard(
     const afl_c_lazy = afl_kit_dep.path("afl.c");
 
     const rt_obj_sub = b.fmt("{s}/afl-compiler-rt.o", .{afl_dir});
-    const rt_obj_lazy = std.Build.LazyPath{ .src_path = .{ .owner = b, .sub_path = rt_obj_sub } };
+    // b.path panics on absolute paths: -Dfuzz_afl_dir must stay relative to
+    // the build root.
+    const rt_obj_lazy = b.path(rt_obj_sub);
 
     const main_obj = b.addObject(.{
         .name = name,
@@ -282,15 +283,14 @@ fn addFuzzBinaryPcGuard(
             .link_libc = true,
         }),
     });
-    exe.addObject(main_obj);
-    exe.addCSourceFile(.{
+    exe.root_module.addObject(main_obj);
+    exe.root_module.addCSourceFile(.{
         .file = afl_c_lazy,
         .flags = &.{},
     });
-    exe.addObjectFile(rt_obj_lazy);
-    exe.linkLibC();
-    exe.linkSystemLibrary("m");
-    exe.linkSystemLibrary("dl");
+    exe.root_module.addObjectFile(rt_obj_lazy);
+    exe.root_module.linkSystemLibrary("m", .{});
+    exe.root_module.linkSystemLibrary("dl", .{});
     const install = b.addInstallFile(exe.getEmittedBin(), name);
     installs[count] = &install.step;
     count += 1;
@@ -320,15 +320,14 @@ fn addFuzzBinaryPcGuard(
                 .link_libc = true,
             }),
         });
-        cmp_exe.addObject(cmp_obj);
-        cmp_exe.addCSourceFile(.{
+        cmp_exe.root_module.addObject(cmp_obj);
+        cmp_exe.root_module.addCSourceFile(.{
             .file = afl_c_lazy,
             .flags = &.{},
         });
-        cmp_exe.addObjectFile(rt_obj_lazy);
-        cmp_exe.linkLibC();
-        cmp_exe.linkSystemLibrary("m");
-        cmp_exe.linkSystemLibrary("dl");
+        cmp_exe.root_module.addObjectFile(rt_obj_lazy);
+        cmp_exe.root_module.linkSystemLibrary("m", .{});
+        cmp_exe.root_module.linkSystemLibrary("dl", .{});
         const cmp_install = b.addInstallFile(cmp_exe.getEmittedBin(), cmp_name);
         installs[count] = &cmp_install.step;
         count += 1;
@@ -339,7 +338,7 @@ fn addFuzzBinaryPcGuard(
 fn setupFuzzing(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     pcguard: bool,
     cmplog: bool,
     targets: []const []const u8,
@@ -430,7 +429,7 @@ fn setupFuzzing(
 fn setupCoverage(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     targets: []const []const u8,
 ) void {
     const lib_mod = b.modules.get("zoqa").?;
