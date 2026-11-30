@@ -4,7 +4,7 @@
 # TODO: add a `fuzz` target once the AFL++ workflow is stable enough to drive
 #       from here (see tests/fuzz/README.md for the current manual workflow).
 
-.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint manual-lint fuzz-lint fuzz-sanitize lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build
+.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint manual-lint fuzz-lint fuzz-sanitize lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build fuzz-run
 
 # Default target
 help:
@@ -19,7 +19,7 @@ help:
 	@echo "  zig-test-discovery  Verify every \`test\` block in src/ is actually run."
 	@echo "                      Catches Zig issue #10018 (lazy-analysis silently"
 	@echo "                      drops tests in unreferenced files). Runs the suite."
-	@echo "  zig-lint            Check Zig source formatting (zig fmt --check src/)."
+	@echo "  zig-lint            Check Zig source formatting (zig fmt --check src/ build.zig tests/fuzz/)."
 	@echo "  zig-doc-lint        Check /// docstring completeness for fn declarations in src/."
 	@echo "                      Optional: WITH_PRIVATE=1   also check private functions."
 	@echo "  zig-docs            Generate API documentation (output: zig-out/docs/)."
@@ -43,13 +43,22 @@ help:
 	@echo "  fuzz-afl-build  Build vendor/aflplusplus against the LLVM version matching Zig (UPDATE=1 pulls AFL++ stable)."
 	@echo "  fuzz-build      Build the fuzzy app (bitcode path; requires matching LLVM)."
 	@echo "                      Optional: ALLOW_LLVM_MISMATCH=1  bypass the version check."
+	@echo "                      Optional: TARGETS=\"config request\"   build only the listed target(s)."
 	@echo "  fuzz-build-pcguard  Build with Zig trace-pc-guard (no LLVM match needed)."
 	@echo "                      Optional: CMPLOG=1  also build -cmplog variants."
+	@echo "                      Optional: TARGETS=\"config request\"   build only the listed target(s)."
 	@echo "  fuzz-sanitize   Check that corpus filenames are Windows-safe (no colons)."
-	@echo "  fuzz-cov        Build + run kcov coverage + analyse (requires kcov)."
+	@echo "  fuzz-cov        Run kcov coverage + analyse (never builds; requires kcov)."
+	@echo "                      Binaries must exist: run 'make fuzz-cov-build' first."
 	@echo "              Optional: TARGETS=\"config request\"   run only the listed target(s)."
-	@echo "              Optional: SKIP_BUILD=1   analyse existing coverage data only."
+	@echo "              Optional: REPORT_ONLY=1   skip kcov, re-analyse existing data."
+	@echo "              Optional: PARALLEL=1   run the kcov phase concurrently."
 	@echo "  fuzz-cov-build  Compile the coverage executables only (no kcov run)."
+	@echo "                      Optional: TARGETS=\"config request\""
+	@echo "  fuzz-run        Run an afl-fuzz campaign (never builds)."
+	@echo "                      Required: TARGET=config"
+	@echo "                      Optional: CONTINUE=1   resume a prior campaign."
+	@echo "                      Binaries must exist: run 'make fuzz-build' first."
 	@echo " "
 	@echo " "
 	@echo "  lint        Run zig-lint, e2e-lint, manual-lint and fuzz-lint (not e2e-catalog-lint)."
@@ -77,8 +86,8 @@ zig-test-discovery:
 	./tools/check_test_count.sh .
 
 zig-lint:
-	@echo "==> zig fmt --check src/"
-	@zig fmt --check src/
+	@echo "==> zig fmt --check src/ build.zig tests/fuzz/"
+	@zig fmt --check src/ build.zig tests/fuzz/
 	@echo "==> zig-lint passed"
 
 # -----------------------------------------------------------------------------
@@ -225,31 +234,46 @@ manual-lint:
 fuzz-afl-build:
 	AFL_DIR="$(AFL_DIR)" ./tests/fuzz/build_afl.sh $(if $(filter 1,$(UPDATE)),--update,)
 
+#   make fuzz-build                      # all targets
+#   make fuzz-build TARGETS=config       # single target
+#   make fuzz-build TARGETS="config request"
 fuzz-build:
-	AFL_DIR="$(AFL_DIR)" ZOQA_FUZZ_ALLOW_LLVM_MISMATCH="$(ALLOW_LLVM_MISMATCH)" ./tests/fuzz/build.sh
+	AFL_DIR="$(AFL_DIR)" ZOQA_FUZZ_ALLOW_LLVM_MISMATCH="$(ALLOW_LLVM_MISMATCH)" ./tests/fuzz/build.sh $(TARGETS)
 
 # Build fuzz binaries using Zig's own trace-pc-guard instrumentation.
 # No LLVM version match required (no bitcode handoff to afl-cc).
-#   make fuzz-build-pcguard            # pcguard only
-#   make fuzz-build-pcguard CMPLOG=1   # also build -cmplog variants
+#   make fuzz-build-pcguard                       # pcguard only
+#   make fuzz-build-pcguard CMPLOG=1              # also build -cmplog variants
+#   make fuzz-build-pcguard TARGETS=request       # single target
 fuzz-build-pcguard:
-	AFL_DIR="$(AFL_DIR)" PCGUARD=1 CMPLOG="$(CMPLOG)" ./tests/fuzz/build.sh
+	AFL_DIR="$(AFL_DIR)" PCGUARD=1 CMPLOG="$(CMPLOG)" ./tests/fuzz/build.sh $(TARGETS)
 
 fuzz-sanitize:
 	./tests/fuzz/sanitize_corpus.sh
 
-# kcov coverage over the fuzz corpora. Requires kcov on PATH.
+# kcov coverage over the fuzz corpora. Never builds: the zoqa-cov-* binaries
+# must already exist (make fuzz-cov-build). Requires kcov on PATH unless
+# REPORT_ONLY=1.
 #   make fuzz-cov                    # all targets
 #   make fuzz-cov TARGETS=config     # single target
-#   make fuzz-cov SKIP_BUILD=1       # analyse existing data only
+#   make fuzz-cov REPORT_ONLY=1      # re-analyse existing data only
+#   make fuzz-cov PARALLEL=1         # run the kcov phase concurrently
 fuzz-cov:
-	./tests/fuzz/coverage.sh $(if $(SKIP_BUILD),--skip-build,) $(TARGETS)
+	./tests/fuzz/run.sh --cov $(if $(REPORT_ONLY),--report-only,) $(if $(PARALLEL),--parallel,) $(TARGETS)
 
 # Compile the coverage executables only (no kcov run, no kcov required).
 #   make fuzz-cov-build
 #   make fuzz-cov-build TARGETS=config
 fuzz-cov-build:
-	./tests/fuzz/coverage.sh --build-only $(TARGETS)
+	./tests/fuzz/build.sh --cov $(TARGETS)
+
+# Run one afl-fuzz campaign. Never builds: the zoqa-fuzz-* binary must
+# already exist (make fuzz-build).
+#   make fuzz-run TARGET=config
+#   make fuzz-run TARGET=config CONTINUE=1
+fuzz-run:
+	@test -n "$(TARGET)" || { echo "error: TARGET=<name> is required (see 'zig build list-fuzzy-harnesses')"; exit 1; }
+	./tests/fuzz/run.sh $(TARGET) $(if $(filter 1,$(CONTINUE)),--continue,)
 
 # -----------------------------------------------------------------------------
 # Linting  bash syntax check + shellcheck on fuzz harness scripts
@@ -258,8 +282,9 @@ FUZZ_SCRIPTS := \
 	tests/fuzz/build.sh \
 	tests/fuzz/build_afl.sh \
 	tests/fuzz/cmin.sh \
-	tests/fuzz/coverage.sh \
 	tests/fuzz/distill.sh \
+	tests/fuzz/lib/common.sh \
+	tests/fuzz/lib/cov_report.sh \
 	tests/fuzz/run.sh \
 	tests/fuzz/sanitize_corpus.sh
 
@@ -270,6 +295,19 @@ fuzz-lint:
 	done
 	@echo "==> shellcheck"
 	@shellcheck $(FUZZ_SCRIPTS)
+	# Registry contract: build.zig is the single source of truth for target
+	# names, and scripts must reject unknown targets with that list.
+	# One logical line: each recipe line runs in its own shell, so the
+	# variable set here must be consumed in the same line. paste joins the
+	# one-name-per-line output into a single line for an exact grep match.
+	@targets=$$(zig build list-fuzzy-harnesses 2>/dev/null | paste -sd' ' -); \
+	if [ -z "$$targets" ]; then \
+		echo "  FAIL: 'zig build list-fuzzy-harnesses' produced no output"; exit 1; \
+	elif ./tests/fuzz/run.sh bogus 2>&1 | grep -qF "Valid targets: $$targets"; then \
+		echo "  OK  registry (unknown target rejected with the build.zig list)"; \
+	else \
+		echo "  FAIL: run.sh did not reject 'bogus' with the build.zig list"; exit 1; \
+	fi
 	@echo "==> fuzz-lint passed"
 
 # -----------------------------------------------------------------------------

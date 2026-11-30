@@ -122,6 +122,10 @@ jobs:
       # e2e dryrun needs the binary built first
       - name: Build
         run: make zig-build-debug
+      # Exercises the -Dcoverage path (cov_runner.zig + all five harnesses);
+      # needs neither AFL++ nor kcov.
+      - name: Build coverage executables
+        run: make fuzz-cov-build
       - name: Run E2E Dry-run
         run: make e2e-dryrun
       - name: Run Zig Test Discovery

@@ -26,7 +26,8 @@
 #
 # Requirements:
 #   - vendor/aflplusplus built (see README.md §Setup step 2)
-#   - zig build -Dfuzz already run (fuzz binaries must exist in zig-out/)
+#   - ./tests/fuzz/build.sh already run (fuzz binaries must exist in zig-out/)
+#   - zig on PATH (target list)
 #   - A completed fuzzing campaign with a non-empty queue in out_<target>/
 #
 # Options:
@@ -49,13 +50,9 @@
 #                          bare basenames; basenames are resolved inside
 #                          corpus_<target>/.
 #
-# Target names:
-#
-#     config   - INI parser + resolveHost          (zoqa-fuzz-config)
-#     request  - CLI args + buildRequest + JSON    (zoqa-fuzz-request)
-#     execute  - full pipeline: auth+retry+gzip    (zoqa-fuzz-execute)
-#     schedule - runSchedule + runMonitor          (zoqa-fuzz-schedule)
-#     clone_job - clone-job dependency graph       (zoqa-fuzz-clone-job)
+# Target names come from build.zig (list them with `zig build list-fuzzy-harnesses`);
+# what each covers is documented in README.md. Each target <name> uses
+# corpus_<name>/, out_<name>/ and zig-out/zoqa-fuzz-<name>.
 
 set -euo pipefail
 
@@ -80,16 +77,10 @@ trap '_handle_stop' INT TERM
 # Locate project root
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$SCRIPT_DIR"
-while [[ "$ROOT" != "/" && ! -f "$ROOT/build.zig" ]]; do
-	ROOT="$(dirname "$ROOT")"
-done
-if [[ ! -f "$ROOT/build.zig" ]]; then
-	echo "error: could not find project root (no build.zig found)" >&2
-	exit 1
-fi
+# shellcheck source=SCRIPTDIR/lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+require_root "$SCRIPT_DIR"
 
-FUZZ_DIR="$ROOT/tests/fuzz"
 AFL_DIR="${AFL_DIR:-$ROOT/vendor/aflplusplus}"
 
 for tool in afl-cmin afl-tmin; do
@@ -103,23 +94,13 @@ done
 export PATH="$AFL_DIR:$PATH"
 
 # ---------------------------------------------------------------------------
-# Target definitions: name -> (corpus_dir, binary_name)
+# Target names come from build.zig (single source of truth). Corpus and
+# binary names follow the convention corpus_<name>/ and zoqa-fuzz-<name>.
+# Runs zig in a $ROOT subshell: --tmin-files paths are resolved against the
+# caller's cwd during argument parsing, so the script must not cd yet.
 # ---------------------------------------------------------------------------
-declare -A CORPUS_DIR=(
-	[config]="corpus_config"
-	[request]="corpus_request"
-	[execute]="corpus_execute"
-	[schedule]="corpus_schedule"
-	[clone_job]="corpus_clone_job"
-)
-declare -A BINARY=(
-	[config]="zoqa-fuzz-config"
-	[request]="zoqa-fuzz-request"
-	[execute]="zoqa-fuzz-execute"
-	[schedule]="zoqa-fuzz-schedule"
-	[clone_job]="zoqa-fuzz-clone-job"
-)
-ALL_TARGETS=(config request execute schedule clone_job)
+TARGET_LIST="$(fuzz_target_names)" || exit 1
+mapfile -t ALL_TARGETS <<<"$TARGET_LIST"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -165,7 +146,7 @@ for arg in "$@"; do
 		exit 1
 		;;
 	*)
-		if [[ -z "${CORPUS_DIR[$arg]+set}" ]]; then
+		if ! is_target "$arg"; then
 			echo "error: unknown target '$arg'." >&2
 			echo "       Valid targets: ${ALL_TARGETS[*]}" >&2
 			exit 1
@@ -326,10 +307,10 @@ for target in "${TARGETS[@]}"; do
 	fi
 
 	queue_dir="$FUZZ_DIR/out_${target}/main-node/queue"
-	corpus_distilled="$FUZZ_DIR/${CORPUS_DIR[$target]}_distilled"
-	corpus_dst="$FUZZ_DIR/${CORPUS_DIR[$target]}"
-	corpus_backup="$FUZZ_DIR/${CORPUS_DIR[$target]}_backup"
-	binary="$ROOT/zig-out/${BINARY[$target]}"
+	corpus_distilled="$FUZZ_DIR/corpus_${target}_distilled"
+	corpus_dst="$FUZZ_DIR/corpus_${target}"
+	corpus_backup="$FUZZ_DIR/corpus_${target}_backup"
+	binary="$ROOT/zig-out/zoqa-fuzz-${target}"
 
 	echo ""
 	echo "================================================================"
@@ -483,16 +464,16 @@ for target in "${TARGETS[@]}"; do
 	echo "--- Step 5/5: Regenerate minimised corpus (cmin.sh) ---"
 	"$FUZZ_DIR/cmin.sh" "$target"
 
-	min_count=$(find "$FUZZ_DIR/${CORPUS_DIR[$target]}_min" -maxdepth 1 -type f 2>/dev/null | wc -l)
+	min_count=$(find "$FUZZ_DIR/corpus_${target}_min" -maxdepth 1 -type f 2>/dev/null | wc -l)
 	echo ""
 	echo "    Summary for '$target':"
 	echo "      Queue entries:     $queue_count"
 	echo "      After afl-cmin:   $distilled_count"
-	echo "      After promotion:  $distilled_count files in ${CORPUS_DIR[$target]}/"
-	echo "      After cmin.sh:    $min_count files in ${CORPUS_DIR[$target]}_min/"
+	echo "      After promotion:  $distilled_count files in corpus_${target}/"
+	echo "      After cmin.sh:    $min_count files in corpus_${target}_min/"
 	if [[ -f "$corpus_dst/.tmin_timeouts" ]]; then
 		timeout_count=$(wc -l <"$corpus_dst/.tmin_timeouts")
-		echo "      Timed-out files:  $timeout_count (see ${CORPUS_DIR[$target]}/.tmin_timeouts)"
+		echo "      Timed-out files:  $timeout_count (see corpus_${target}/.tmin_timeouts)"
 	fi
 done
 
