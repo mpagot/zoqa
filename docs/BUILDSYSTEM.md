@@ -172,7 +172,7 @@ Conventions:
    | `e2e*`       | E2E suite, its linter, the test catalog check                     |
    | `manual-*`   | linting of `tests/manual/` scripts                                |
    | `fuzz-*`     | AFL++ build, fuzz binaries, corpus checks, coverage, script lint  |
-   | `makefile-*` | checks on the Makefile itself                                     |
+   | `utility-*`  | checks on the repository's own tooling (Makefile, tools/ scripts) |
    | `lint`       | aggregate of several linters                                      |
 
 5. No logic in recipes: variable mapping and aggregation only. Anything longer than
@@ -190,8 +190,8 @@ zig-build-safe:
 ```
 
 `Manually:` is required. `Options:` is required when the target reads a make
-variable. Conventions 1, 2 and 4 and the comment block are checked by
-`make makefile-lint`; the naming part of convention 2 is a review rule.
+variable. Conventions 1, 2 and 4 are checked by `make utility-makefile-lint`;
+the comment block and the naming part of convention 2 are review rules.
 
 ### `tools/`: checkers and linters
 
@@ -229,13 +229,13 @@ user-supplied names and enumerate the full set). Three generations:
    the build configurer just to read five strings. Zig 0.17 removed custom steps
    (the configurer/maker split). Porting it as a reporter executable would compile
    and run a program on every script call to print the same five strings.
-3. **Committed data file** (decided; lands with the Zig 0.17 migration):
-   `tests/fuzz/targets.txt`, one name per line, blank lines and `#` comment lines
-   ignored, file order = display order. `build.zig` embeds the file and splits it
-   at configure time (reading a tracked file is pure; only make-time execution is
-   forbidden). The scripts read it directly: no `zig` call, and checking a target
-   name works on a machine without Zig. `make fuzz-list` prints it for humans and
-   agents. The `list-fuzzy-harnesses` step is deleted.
+3. **Committed data file** (current): `tests/fuzz/targets.txt`, one name per
+   line, blank lines and `#` comment lines ignored, file order = display order.
+   `build.zig` reads the file and splits it at configure time (reading a tracked
+   file is pure; only make-time execution is forbidden). The scripts read it
+   directly: no `zig` call, and checking a target name works on a machine
+   without Zig. `make fuzz-list` prints it for humans and agents. The
+   `list-fuzzy-harnesses` custom step was deleted.
 
 Keeping the file honest:
 

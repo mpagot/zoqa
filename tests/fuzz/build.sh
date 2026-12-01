@@ -40,7 +40,7 @@
 #     PCGUARD mode: only afl-compiler-rt.o must exist in AFL_DIR.
 #   - --cov mode: nothing beyond zig on PATH.
 #
-# Targets (names come from build.zig; list them with `zig build list-fuzzy-harnesses`):
+# Targets (names come from tests/fuzz/targets.txt; list them with `make fuzz-list`):
 #
 #     zoqa-fuzz-config    - INI parser + resolveHost (all 7 branches)
 #     zoqa-fuzz-request   - CLI arg parser + buildRequest + parseLinkHeader + JSON
@@ -80,7 +80,7 @@ done
 
 cd "$ROOT"
 
-# Target names come from build.zig (single source of truth).
+# Target names come from tests/fuzz/targets.txt (single source of truth).
 TARGET_LIST="$(fuzz_target_names)" || exit 1
 mapfile -t ALL_TARGETS <<<"$TARGET_LIST"
 

@@ -123,7 +123,7 @@ make fuzz-build
 ./tests/fuzz/build.sh
 # Produces all the test binaries in zig-out/
 
-# Build only specific targets (valid names: `zig build list-fuzzy-harnesses`)
+# Build only specific targets (valid names: `make fuzz-list`)
 make fuzz-build TARGETS=config
 make fuzz-build-pcguard TARGETS="config request"
 ```
@@ -216,10 +216,6 @@ must already exist (`./tests/fuzz/build.sh <target>` or
 
 # Resume a prior campaign
 ./tests/fuzz/run.sh config --continue
-
-# Or via the Makefile:
-make fuzz-run TARGET=config
-make fuzz-run TARGET=config CONTINUE=1
 ```
 
 The script sets `AFL_SKIP_CPUFREQ=1` and `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1`

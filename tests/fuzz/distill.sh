@@ -27,7 +27,6 @@
 # Requirements:
 #   - vendor/aflplusplus built (see README.md §Setup step 2)
 #   - ./tests/fuzz/build.sh already run (fuzz binaries must exist in zig-out/)
-#   - zig on PATH (target list)
 #   - A completed fuzzing campaign with a non-empty queue in out_<target>/
 #
 # Options:
@@ -50,7 +49,7 @@
 #                          bare basenames; basenames are resolved inside
 #                          corpus_<target>/.
 #
-# Target names come from build.zig (list them with `zig build list-fuzzy-harnesses`);
+# Target names come from tests/fuzz/targets.txt (list them with `make fuzz-list`);
 # what each covers is documented in README.md. Each target <name> uses
 # corpus_<name>/, out_<name>/ and zig-out/zoqa-fuzz-<name>.
 
@@ -94,10 +93,10 @@ done
 export PATH="$AFL_DIR:$PATH"
 
 # ---------------------------------------------------------------------------
-# Target names come from build.zig (single source of truth). Corpus and
-# binary names follow the convention corpus_<name>/ and zoqa-fuzz-<name>.
-# Runs zig in a $ROOT subshell: --tmin-files paths are resolved against the
-# caller's cwd during argument parsing, so the script must not cd yet.
+# Target names come from tests/fuzz/targets.txt (single source of truth).
+# Corpus and binary names follow the convention corpus_<name>/ and
+# zoqa-fuzz-<name>. Argument parsing happens before the script cds to $ROOT:
+# --tmin-files paths are resolved against the caller's cwd.
 # ---------------------------------------------------------------------------
 TARGET_LIST="$(fuzz_target_names)" || exit 1
 mapfile -t ALL_TARGETS <<<"$TARGET_LIST"

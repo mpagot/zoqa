@@ -1,10 +1,12 @@
 # Convenience targets wrapping the standard Zig and Bash commands.
 # All targets are documented below; run `make help` for a quick reference.
 #
-# TODO: add a `fuzz` target once the AFL++ workflow is stable enough to drive
-#       from here (see tests/fuzz/README.md for the current manual workflow).
+# The fuzz family wraps the batch stages of the pipeline (build, coverage,
+# checks). The campaign stage (tests/fuzz/run.sh) is intentionally not
+# wrapped: it is interactive and long-running, and its preconditions
+# (minimised corpus via cmin.sh) are managed by the pipeline scripts.
 
-.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint manual-lint fuzz-lint fuzz-sanitize lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build fuzz-run
+.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint e2e-list manual-lint fuzz-lint fuzz-list fuzz-sanitize lint utility-makefile-lint utility-tools-lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build
 
 # Default target
 help:
@@ -39,7 +41,9 @@ help:
 	@echo " "
 	@echo "  manual-lint     Run bash -n and shellcheck on manual test scripts."
 	@echo " "
-	@echo "  fuzz-lint       Run bash -n and shellcheck on tests/fuzz/ scripts."
+	@echo "  fuzz-lint       Run bash -n and shellcheck on tests/fuzz/ scripts,"
+	@echo "                      plus the targets.txt registry check."
+	@echo "  fuzz-list       List valid TARGETS= values (one per line)."
 	@echo "  fuzz-afl-build  Build vendor/aflplusplus against the LLVM version matching Zig (UPDATE=1 pulls AFL++ stable)."
 	@echo "  fuzz-build      Build the fuzzy app (bitcode path; requires matching LLVM)."
 	@echo "                      Optional: ALLOW_LLVM_MISMATCH=1  bypass the version check."
@@ -55,13 +59,14 @@ help:
 	@echo "              Optional: PARALLEL=1   run the kcov phase concurrently."
 	@echo "  fuzz-cov-build  Compile the coverage executables only (no kcov run)."
 	@echo "                      Optional: TARGETS=\"config request\""
-	@echo "  fuzz-run        Run an afl-fuzz campaign (never builds)."
-	@echo "                      Required: TARGET=config"
-	@echo "                      Optional: CONTINUE=1   resume a prior campaign."
-	@echo "                      Binaries must exist: run 'make fuzz-build' first."
 	@echo " "
+	@echo "  utility-makefile-lint Check the Makefile itself (.PHONY, help,"
+	@echo "                      family prefixes, option variables)."
+	@echo "  utility-tools-lint    Run bash -n and shellcheck on tools/ scripts."
 	@echo " "
-	@echo "  lint        Run zig-lint, e2e-lint, manual-lint and fuzz-lint (not e2e-catalog-lint)."
+	@echo "  lint        Run zig-lint, e2e-lint, manual-lint, fuzz-lint,"
+	@echo "              utility-makefile-lint and utility-tools-lint, plus the"
+	@echo "              no-make-in-scripts check (not e2e-catalog-lint)."
 
 zig-build-debug:
 	zig build
@@ -267,13 +272,11 @@ fuzz-cov:
 fuzz-cov-build:
 	./tests/fuzz/build.sh --cov $(TARGETS)
 
-# Run one afl-fuzz campaign. Never builds: the zoqa-fuzz-* binary must
-# already exist (make fuzz-build).
-#   make fuzz-run TARGET=config
-#   make fuzz-run TARGET=config CONTINUE=1
-fuzz-run:
-	@test -n "$(TARGET)" || { echo "error: TARGET=<name> is required (see 'zig build list-fuzzy-harnesses')"; exit 1; }
-	./tests/fuzz/run.sh $(TARGET) $(if $(filter 1,$(CONTINUE)),--continue,)
+# List valid TARGETS= values (one per line), from tests/fuzz/targets.txt.
+# $$ is deliberate: make expands one $ before grep sees the regex.
+# Manually:  grep -vE '^[[:space:]]*(#|$)' tests/fuzz/targets.txt
+fuzz-list:
+	@grep -vE '^[[:space:]]*(#|$$)' tests/fuzz/targets.txt
 
 # -----------------------------------------------------------------------------
 # Linting  bash syntax check + shellcheck on fuzz harness scripts
@@ -286,7 +289,8 @@ FUZZ_SCRIPTS := \
 	tests/fuzz/lib/common.sh \
 	tests/fuzz/lib/cov_report.sh \
 	tests/fuzz/run.sh \
-	tests/fuzz/sanitize_corpus.sh
+	tests/fuzz/sanitize_corpus.sh \
+	tools/check_fuzz_registry.sh
 
 fuzz-lint:
 	@echo "==> bash -n syntax check"
@@ -295,23 +299,41 @@ fuzz-lint:
 	done
 	@echo "==> shellcheck"
 	@shellcheck $(FUZZ_SCRIPTS)
-	# Registry contract: build.zig is the single source of truth for target
-	# names, and scripts must reject unknown targets with that list.
-	# One logical line: each recipe line runs in its own shell, so the
-	# variable set here must be consumed in the same line. paste joins the
-	# one-name-per-line output into a single line for an exact grep match.
-	@targets=$$(zig build list-fuzzy-harnesses 2>/dev/null | paste -sd' ' -); \
-	if [ -z "$$targets" ]; then \
-		echo "  FAIL: 'zig build list-fuzzy-harnesses' produced no output"; exit 1; \
-	elif ./tests/fuzz/run.sh bogus 2>&1 | grep -qF "Valid targets: $$targets"; then \
-		echo "  OK  registry (unknown target rejected with the build.zig list)"; \
-	else \
-		echo "  FAIL: run.sh did not reject 'bogus' with the build.zig list"; exit 1; \
-	fi
+	@echo "==> fuzz registry check"
+	@bash tools/check_fuzz_registry.sh
 	@echo "==> fuzz-lint passed"
+
+# -----------------------------------------------------------------------------
+# Linting  the repository's own tooling (Makefile, tools/ scripts)
+# -----------------------------------------------------------------------------
+TOOLS_SCRIPTS := \
+	tools/check_fuzz_registry.sh \
+	tools/check_no_make_in_scripts.sh \
+	tools/check_suite_registry.sh \
+	tools/check_test_catalog.sh \
+	tools/check_test_count.sh \
+	tools/gen_changelog_entry.sh
+
+# Validate the Makefile itself: every target in .PHONY and in `make help`,
+# known family prefix, UPPER_CASE option variables (~3 or fewer per target).
+utility-makefile-lint:
+	@echo "==> Makefile structure check"
+	@python3 tools/check_makefile.py
+	@echo "==> utility-makefile-lint passed"
+
+utility-tools-lint:
+	@echo "==> bash -n syntax check"
+	@for f in $(TOOLS_SCRIPTS); do \
+		bash -n "$$f" && echo "  OK  $$f" || echo "  FAIL $$f"; \
+	done
+	@echo "==> shellcheck"
+	@shellcheck $(TOOLS_SCRIPTS)
+	@echo "==> utility-tools-lint passed"
 
 # -----------------------------------------------------------------------------
 # Aggregate lint target
 # -----------------------------------------------------------------------------
-lint: zig-lint e2e-lint manual-lint fuzz-lint
+lint: zig-lint e2e-lint manual-lint fuzz-lint utility-makefile-lint utility-tools-lint
+	@echo "==> scripts must not invoke the repository Makefile"
+	@bash tools/check_no_make_in_scripts.sh
 	@echo "==> all linters passed"
