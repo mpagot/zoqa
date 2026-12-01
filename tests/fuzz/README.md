@@ -149,17 +149,19 @@ immunity to the bitcode miscompilation bug (see
 # From the project root
 make fuzz-build-pcguard
 # Or directly:
-PCGUARD=1 ./tests/fuzz/build.sh
+./tests/fuzz/build.sh --pcguard
 ```
 
 ##### CmpLog variant (pcguard only)
 
-With `CMPLOG=1`, an additional `<name>-cmplog` binary is built per target
+With `--cmplog`, an additional `<name>-cmplog` binary is built per target
 (using `.fuzz = true`, which enables Zig's comparison-tracking hooks). Use it
 as the `-c` argument to `afl-fuzz` for a CmpLog secondary node:
 
 ```sh
 make fuzz-build-pcguard CMPLOG=1
+# Or directly:
+./tests/fuzz/build.sh --pcguard --cmplog
 # Produces zoqa-fuzz-<target> and zoqa-fuzz-<target>-cmplog
 
 # Example afl-fuzz invocation with CmpLog:
@@ -187,7 +189,7 @@ make fuzz-build-pcguard AFL_DIR=/path/to/aflplusplus
 
 # Or running the build script directly:
 AFL_DIR=/path/to/aflplusplus ./tests/fuzz/build.sh
-AFL_DIR=/path/to/aflplusplus PCGUARD=1 ./tests/fuzz/build.sh
+AFL_DIR=/path/to/aflplusplus ./tests/fuzz/build.sh --pcguard
 ```
 
 ## Workflow

@@ -251,7 +251,7 @@ fuzz-build:
 #   make fuzz-build-pcguard CMPLOG=1              # also build -cmplog variants
 #   make fuzz-build-pcguard TARGETS=request       # single target
 fuzz-build-pcguard:
-	AFL_DIR="$(AFL_DIR)" PCGUARD=1 CMPLOG="$(CMPLOG)" ./tests/fuzz/build.sh $(TARGETS)
+	AFL_DIR="$(AFL_DIR)" ./tests/fuzz/build.sh --pcguard $(if $(filter 1,$(CMPLOG)),--cmplog,) $(TARGETS)
 
 fuzz-sanitize:
 	./tests/fuzz/sanitize_corpus.sh

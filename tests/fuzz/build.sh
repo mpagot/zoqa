@@ -3,8 +3,8 @@
 #
 # Usage:
 #   ./tests/fuzz/build.sh [targets...] [ZIG_BUILD_ARGS...]
-#   PCGUARD=1 ./tests/fuzz/build.sh [targets...] [ZIG_BUILD_ARGS...]
-#   CMPLOG=1 PCGUARD=1 ./tests/fuzz/build.sh [targets...] [ZIG_BUILD_ARGS...]
+#   ./tests/fuzz/build.sh --pcguard [targets...] [ZIG_BUILD_ARGS...]
+#   ./tests/fuzz/build.sh --pcguard --cmplog [targets...] [ZIG_BUILD_ARGS...]
 #   ./tests/fuzz/build.sh --cov [targets...] [ZIG_BUILD_ARGS...]
 #
 # Run from the project root or from tests/fuzz/; the script locates the root
@@ -23,21 +23,21 @@
 # Build modes:
 #   (default)      Bitcode path: Zig emits .bc, afl-cc reads it. Requires
 #                  afl-cc's LLVM major version to match Zig's bundled LLVM.
-#   PCGUARD=1      Trace-pc-guard path: Zig instruments itself (no bitcode
+#   --pcguard      Trace-pc-guard path: Zig instruments itself (no bitcode
 #                  handoff). Only needs afl-compiler-rt.o from AFL++. No
 #                  LLVM version match required.
-#   CMPLOG=1       (with PCGUARD=1) Also build -cmplog variants per target
+#   --cmplog       (with --pcguard) Also build -cmplog variants per target
 #                  for use as afl-fuzz -c secondary node.
 #   --cov          Coverage path: plain compile of zoqa-cov-<name>
 #                  executables (zig-out/zoqa-cov-*). No AFL++ requirement,
-#                  no LLVM version check; PCGUARD/CMPLOG are not valid here.
+#                  no LLVM version check; --pcguard/--cmplog are not valid here.
 #
 # Requirements:
 #   - Fuzz modes: vendor/aflplusplus built (make fuzz-afl-build; any LLVM
-#     works for PCGUARD mode, matching LLVM required for default mode).
+#     works for --pcguard mode, matching LLVM required for default mode).
 #     Default mode: afl-cc on PATH with matching LLVM major version.
 #     Set ZOQA_FUZZ_ALLOW_LLVM_MISMATCH=1 to bypass the check.
-#     PCGUARD mode: only afl-compiler-rt.o must exist in AFL_DIR.
+#     --pcguard mode: only afl-compiler-rt.o must exist in AFL_DIR.
 #   - --cov mode: nothing beyond zig on PATH.
 #
 # Targets (names come from tests/fuzz/targets.txt; list them with `make fuzz-list`):
@@ -56,11 +56,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 require_root "$SCRIPT_DIR"
 
-PCGUARD="${PCGUARD:-0}"
-CMPLOG="${CMPLOG:-0}"
+# The modes used to be selected with PCGUARD=1 / CMPLOG=1 in the environment.
+# Capture them before the mode variables below are assigned; after the argument
+# loop they are only used to warn about a stale caller.
+ENV_PCGUARD="${PCGUARD:-0}"
+ENV_CMPLOG="${CMPLOG:-0}"
 
-# Split arguments: --cov selects coverage mode; words starting with '-' are
-# forwarded to zig build unchanged; any other word is a target name.
+PCGUARD=0
+CMPLOG=0
+
+# Split arguments: --cov selects coverage mode, --pcguard/--cmplog select the
+# fuzz instrumented mode, words starting with '-' are forwarded to zig build
+# unchanged, any other word is a target name.
 COV_MODE=0
 ZIG_ARGS=()
 SELECTED=()
@@ -68,6 +75,12 @@ for arg in "$@"; do
 	case "$arg" in
 	--cov)
 		COV_MODE=1
+		;;
+	--pcguard)
+		PCGUARD=1
+		;;
+	--cmplog)
+		CMPLOG=1
 		;;
 	-*)
 		ZIG_ARGS+=("$arg")
@@ -77,6 +90,18 @@ for arg in "$@"; do
 		;;
 	esac
 done
+
+if [[ "$ENV_PCGUARD" != 0 && $PCGUARD -eq 0 ]]; then
+	echo "warning: the PCGUARD environment variable is ignored; use --pcguard." >&2
+fi
+if [[ "$ENV_CMPLOG" != 0 && $CMPLOG -eq 0 ]]; then
+	echo "warning: the CMPLOG environment variable is ignored; use --cmplog." >&2
+fi
+
+if [[ $CMPLOG -eq 1 && $PCGUARD -eq 0 ]]; then
+	echo "error: --cmplog requires --pcguard (Cmplog variants are pcguard-only)." >&2
+	exit 1
+fi
 
 cd "$ROOT"
 
@@ -93,8 +118,8 @@ for t in "${SELECTED[@]}"; do
 done
 
 if [[ $COV_MODE -eq 1 ]]; then
-	if [[ "$PCGUARD" == "1" || "$CMPLOG" == "1" ]]; then
-		echo "error: PCGUARD/CMPLOG are fuzz-only options; they cannot be combined with --cov." >&2
+	if [[ $PCGUARD -eq 1 || $CMPLOG -eq 1 ]]; then
+		echo "error: --pcguard/--cmplog are fuzz-only options; they cannot be combined with --cov." >&2
 		exit 1
 	fi
 	BUILD_ARGS=(-Dcoverage)
@@ -103,7 +128,7 @@ else
 	# Use the AFL_DIR environment variable if provided, otherwise default to vendor/
 	AFL_DIR="${AFL_DIR:-$ROOT/vendor/aflplusplus}"
 
-	if [[ "$PCGUARD" == "1" ]]; then
+	if [[ $PCGUARD -eq 1 ]]; then
 		# PCGUARD mode: only need afl-compiler-rt.o, no afl-cc, no LLVM check.
 		if [[ ! -f "$AFL_DIR/afl-compiler-rt.o" ]]; then
 			echo "error: $AFL_DIR/afl-compiler-rt.o not found." >&2
@@ -149,7 +174,7 @@ else
 				echo "       Zig emits LLVM $ZIG_LLVM_MAJOR bitcode, but afl-cc links using LLVM $AFL_LLVM_MAJOR." >&2
 				echo "       This mismatch corrupts bitcode optimization and causes false crashes." >&2
 				echo "       Run './tests/fuzz/build_afl.sh' (or 'make fuzz-afl-build') to recompile AFL++ with LLVM $ZIG_LLVM_MAJOR." >&2
-				echo "       Or use PCGUARD=1 to avoid the bitcode handoff entirely." >&2
+				echo "       Or use --pcguard to avoid the bitcode handoff entirely." >&2
 				exit 1
 			fi
 		fi
@@ -163,16 +188,16 @@ else
 	unset AFL_DIR
 
 	BUILD_ARGS=(-Dfuzz "-Dfuzz_afl_dir=$FUZZ_AFL_DIR")
-	if [[ "$PCGUARD" == "1" ]]; then
+	if [[ $PCGUARD -eq 1 ]]; then
 		BUILD_ARGS+=(-Dfuzz_pcguard)
-		if [[ "$CMPLOG" == "1" ]]; then
+		if [[ $CMPLOG -eq 1 ]]; then
 			BUILD_ARGS+=(-Dfuzz_cmplog)
 		fi
 	fi
 
 	MODE="bitcode"
-	[[ "$PCGUARD" == "1" ]] && MODE="pcguard"
-	[[ "$CMPLOG" == "1" && "$PCGUARD" == "1" ]] && MODE="pcguard+cmplog"
+	[[ $PCGUARD -eq 1 ]] && MODE="pcguard"
+	[[ $CMPLOG -eq 1 ]] && MODE="pcguard+cmplog"
 fi
 
 for t in "${SELECTED[@]}"; do

@@ -255,7 +255,7 @@ if [[ $COV_MODE -eq 0 ]]; then
 	if [[ -n "$DICT_NAME" ]]; then
 		AFL_ARGS+=(-x "$DICT_FILE")
 	fi
-	# CmpLog secondary binary (built with PCGUARD=1 CMPLOG=1). Auto-detected:
+	# CmpLog secondary binary (built with --pcguard --cmplog). Auto-detected:
 	# if zoqa-fuzz-<target>-cmplog exists next to the main binary, use it as -c.
 	# Set ZOQA_FUZZ_NO_CMPLOG=1 to disable.
 	if [[ "${ZOQA_FUZZ_NO_CMPLOG:-0}" != "1" && -x "$ROOT/zig-out/$CMPLOG_BIN" ]]; then

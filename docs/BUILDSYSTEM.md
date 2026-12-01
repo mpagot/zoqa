@@ -198,9 +198,12 @@ the comment block and the naming part of convention 2 are review rules.
 Every checker and linter lives here, whatever area it covers
 (`check_docstrings.py`, `check_test_count.sh`, `check_test_catalog.sh`,
 `check_suite_registry.sh`, and so on). A checker reads the repository and reports;
-it does not change state or run a workflow. Checkers are called from make targets
-and are not part of any build or test pipeline. `tests/<area>/` holds only the
-workflow scripts of that area and their `lib/`.
+it does not change state or run a workflow. A script that *can* change state is a
+workflow even when its default mode only reports: `tests/fuzz/sanitize_corpus.sh`
+checks corpus filenames but renames them with `--fix`, so it stays next to the
+fuzz workflow it serves. Checkers are called from make targets and are not part
+of any build or test pipeline. `tests/<area>/` holds only the workflow scripts of
+that area and their `lib/`.
 
 ## CI and the layers
 
