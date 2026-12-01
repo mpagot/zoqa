@@ -36,7 +36,7 @@
 #       (run ./tests/fuzz/cmin.sh <target> first if needed)
 #     - For --continue: out_<target>/ must already contain a prior campaign
 #   --cov mode:
-#     - zig on PATH (target list from build.zig)
+#     - zig on PATH
 #     - kcov on PATH (unless --report-only)
 #     - jq on PATH
 #     - Built zig-out/zoqa-cov-<name> per selected target (unless
@@ -53,7 +53,7 @@
 #   AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES - skip /proc/sys/kernel/core_pattern check
 #   Any other AFL_* variable is passed through to afl-fuzz unchanged.
 #
-# Target names come from build.zig (list them with `zig build list-fuzzy-harnesses`);
+# Target names come from tests/fuzz/targets.txt (list them with `make fuzz-list`);
 # what each covers is documented in README.md. Each target <name> uses
 # zig-out/zoqa-fuzz-<name> (plus -cmplog when built), corpus_<name>_min/
 # and out_<name>/. Dictionaries are listed in the DICT map below.
@@ -76,9 +76,8 @@ REPORT_FILE="$FUZZ_DIR/coverage_report.txt"
 # ---------------------------------------------------------------------------
 # Target definitions
 # ---------------------------------------------------------------------------
-# Target names come from build.zig (single source of truth); the binaries are
-# zoqa-fuzz-<name> / zoqa-cov-<name> by convention. Runs zig in a $ROOT
-# subshell so the caller's cwd does not matter.
+# Target names come from tests/fuzz/targets.txt (single source of truth); the
+# binaries are zoqa-fuzz-<name> / zoqa-cov-<name> by convention.
 TARGET_LIST="$(fuzz_target_names)" || exit 1
 mapfile -t ALL_TARGETS <<<"$TARGET_LIST"
 
@@ -256,7 +255,7 @@ if [[ $COV_MODE -eq 0 ]]; then
 	if [[ -n "$DICT_NAME" ]]; then
 		AFL_ARGS+=(-x "$DICT_FILE")
 	fi
-	# CmpLog secondary binary (built with PCGUARD=1 CMPLOG=1). Auto-detected:
+	# CmpLog secondary binary (built with --pcguard --cmplog). Auto-detected:
 	# if zoqa-fuzz-<target>-cmplog exists next to the main binary, use it as -c.
 	# Set ZOQA_FUZZ_NO_CMPLOG=1 to disable.
 	if [[ "${ZOQA_FUZZ_NO_CMPLOG:-0}" != "1" && -x "$ROOT/zig-out/$CMPLOG_BIN" ]]; then

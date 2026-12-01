@@ -1,7 +1,10 @@
 const std = @import("std");
 
-/// One fuzz/coverage target. This table is the single source of truth for
-/// the target names; shell scripts discover them via `zig build list-fuzzy-harnesses`.
+/// Fuzz/coverage target names, read from tests/fuzz/targets.txt at configure
+/// time. The file is the single source of truth: one name per line, blank
+/// lines and `#` comment lines ignored, file order = display order. Shell
+/// scripts read the same file directly, so checking a target name works on a
+/// machine without Zig.
 ///
 /// All paths are derived by convention from `name`:
 ///   fuzz harness      tests/fuzz/fuzz_<name>.zig
@@ -9,54 +12,25 @@ const std = @import("std");
 ///   fuzz binary       zoqa-fuzz-<name>
 ///   coverage binary   zoqa-cov-<name>
 ///   corpus directory  tests/fuzz/corpus_<name>/  (used by scripts only)
-const FuzzTarget = struct {
-    name: []const u8,
-    /// The request harnesses import src/main.zig as the "main" module.
-    needs_main: bool = false,
-};
-
-const fuzz_targets = [_]FuzzTarget{
-    .{ .name = "config" },
-    .{ .name = "request", .needs_main = true },
-    .{ .name = "execute" },
-    .{ .name = "schedule" },
-    .{ .name = "clone_job" },
-};
-
-/// Registers the `list-fuzzy-harnesses` step, which prints every target name, one
-/// per line, to stdout. Registered unconditionally (no -Dfuzz/-Dcoverage,
-/// no external tools required) so scripts can read the target list cheaply
-/// at any time.
-fn registerListTargetsStep(b: *std.Build) void {
-    const Tls = @TypeOf(b.install_tls);
-    const tls = b.allocator.create(Tls) catch @panic("OOM");
-    tls.* = .{
-        .step = .init(.{
-            .id = .custom,
-            .name = "list-fuzzy-harnesses",
-            .owner = b,
-            .makeFn = listTargetsMake,
-        }),
-        .description = b.dupe("Print the fuzz/coverage target names, one per line"),
-    };
-    b.top_level_steps.put(b.allocator, "list-fuzzy-harnesses", tls) catch @panic("OOM");
-}
-
-fn listTargetsMake(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-    _ = step;
-    _ = options;
-    var buf: [1024]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&buf);
-    for (fuzz_targets) |t| {
-        try stdout.interface.print("{s}\n", .{t.name});
+fn readFuzzTargets(b: *std.Build) anyerror![]const []const u8 {
+    const raw = try std.fs.cwd().readFileAlloc(b.allocator, "tests/fuzz/targets.txt", 64 * 1024);
+    var names: std.ArrayListUnmanaged([]const u8) = .{};
+    defer names.deinit(b.allocator);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const owned = try b.allocator.dupe(u8, line);
+        try names.append(b.allocator, owned);
     }
-    try stdout.interface.flush();
+    return names.toOwnedSlice(b.allocator);
 }
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) anyerror!void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols from the binary");
+    const fuzz_targets = try readFuzzTargets(b);
 
     // Library module exposed to consumers of this package.
     // Note: Zig uses a root source file approach. Only files that are explicitly
@@ -185,17 +159,14 @@ pub fn build(b: *std.Build) void {
     const docs_step = b.step("docs", "Generate API documentation (output: zig-out/docs/)");
     docs_step.dependOn(&install_docs.step);
 
-    // Target registry: always available, no dependencies required.
-    registerListTargetsStep(b);
-
     if (b.option(bool, "fuzz", "enable building tooling for fuzz testing") orelse false) {
         const pcguard = b.option(bool, "fuzz_pcguard", "use Zig trace-pc-guard instrumentation instead of afl-cc bitcode passes (no LLVM version match required)") orelse false;
         const cmplog = b.option(bool, "fuzz_cmplog", "also build -cmplog variants (requires -Dfuzz_pcguard)") orelse false;
-        setupFuzzing(b, target, optimize, pcguard, cmplog and pcguard);
+        setupFuzzing(b, target, optimize, pcguard, cmplog and pcguard, fuzz_targets);
     }
 
     if (b.option(bool, "coverage", "enable kcov coverage targets") orelse false) {
-        setupCoverage(b, target, optimize);
+        setupCoverage(b, target, optimize, fuzz_targets);
     }
 }
 
@@ -371,6 +342,7 @@ fn setupFuzzing(
     optimize: std.builtin.OptimizeMode,
     pcguard: bool,
     cmplog: bool,
+    targets: []const []const u8,
 ) void {
     const afl = b.lazyImport(@This(), "afl_kit") orelse return;
     // Path to AFL++ source tree (for afl.c + afl-compiler-rt.o). Overridable
@@ -413,24 +385,21 @@ fn setupFuzzing(
     //   execute   - full execute pipeline: auth + retry + gzip + openQAReq
     //   schedule  - runSchedule sync + async paths and runMonitor
     //   clone_job - clone-job dependency graph algorithm
-    for (fuzz_targets) |t| {
-        const name = b.fmt("zoqa-fuzz-{s}", .{t.name});
-        const src = b.fmt("tests/fuzz/fuzz_{s}.zig", .{t.name});
-        const imports = if (t.needs_main)
-            &[_]std.Build.Module.Import{
-                .{ .name = "main", .module = main_mod },
-                .{ .name = "zoqa", .module = lib_mod },
-            }
-        else
-            &[_]std.Build.Module.Import{
-                .{ .name = "zoqa", .module = lib_mod },
-            };
-        const installs = addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, name, src, imports);
+    // Every harness gets the same imports: Zig only analyzes referenced code,
+    // so offering a module a harness never uses costs nothing.
+    const imports = [_]std.Build.Module.Import{
+        .{ .name = "main", .module = main_mod },
+        .{ .name = "zoqa", .module = lib_mod },
+    };
+    for (targets) |target_name| {
+        const name = b.fmt("zoqa-fuzz-{s}", .{target_name});
+        const src = b.fmt("tests/fuzz/fuzz_{s}.zig", .{target_name});
+        const installs = addFuzzBinary(b, afl, target, optimize, pcguard, cmplog, afl_dir, name, src, &imports);
         // Per-target step: `zig build -Dfuzz fuzz-<name>` builds and
         // installs a single binary (base + -cmplog for pcguard). The
         // default install step keeps building all of them, so a bare
         // `zig build -Dfuzz` is unchanged.
-        const step = b.step(b.fmt("fuzz-{s}", .{t.name}), b.fmt("Build and install zoqa-fuzz-{s}", .{t.name}));
+        const step = b.step(b.fmt("fuzz-{s}", .{target_name}), b.fmt("Build and install zoqa-fuzz-{s}", .{target_name}));
         for (installs) |install_step| {
             step.dependOn(install_step);
             b.getInstallStep().dependOn(install_step);
@@ -462,6 +431,7 @@ fn setupCoverage(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    targets: []const []const u8,
 ) void {
     const lib_mod = b.modules.get("zoqa").?;
 
@@ -493,21 +463,17 @@ fn setupCoverage(
         },
     });
 
-    // Same five targets as the fuzz pipeline; what each covers is documented
-    // in tests/fuzz/README.md. Harnesses and corpora follow the
-    // cov_harness_<name>.zig / corpus_<name>/ conventions.
-    for (fuzz_targets) |t| {
-        const exe_name = b.fmt("zoqa-cov-{s}", .{t.name});
-        const harness = b.fmt("tests/fuzz/cov_harness_{s}.zig", .{t.name});
-        const imports = if (t.needs_main)
-            &[_]std.Build.Module.Import{
-                .{ .name = "main", .module = main_mod },
-                .{ .name = "zoqa", .module = lib_mod },
-            }
-        else
-            &[_]std.Build.Module.Import{
-                .{ .name = "zoqa", .module = lib_mod },
-            };
+    // Same targets as the fuzz pipeline; what each covers is documented in
+    // tests/fuzz/README.md. Harnesses and corpora follow the
+    // cov_harness_<name>.zig / corpus_<name>/ conventions. Like the fuzz
+    // path, every harness gets the same imports.
+    const imports = [_]std.Build.Module.Import{
+        .{ .name = "main", .module = main_mod },
+        .{ .name = "zoqa", .module = lib_mod },
+    };
+    for (targets) |target_name| {
+        const exe_name = b.fmt("zoqa-cov-{s}", .{target_name});
+        const harness = b.fmt("tests/fuzz/cov_harness_{s}.zig", .{target_name});
 
         const exe = b.addExecutable(.{
             .name = exe_name,
@@ -518,7 +484,7 @@ fn setupCoverage(
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
-                .imports = imports,
+                .imports = &imports,
             }),
         });
 
@@ -527,7 +493,7 @@ fn setupCoverage(
         // installs a single binary (no kcov run). The default install step
         // keeps building all of them, so a bare `zig build -Dcoverage` is
         // the build-all form.
-        const step = b.step(b.fmt("coverage-{s}", .{t.name}), b.fmt("Build and install zoqa-cov-{s}", .{t.name}));
+        const step = b.step(b.fmt("coverage-{s}", .{target_name}), b.fmt("Build and install zoqa-cov-{s}", .{target_name}));
         step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
     }

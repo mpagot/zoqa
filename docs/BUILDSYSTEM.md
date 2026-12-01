@@ -6,9 +6,9 @@ the few intentional design decisions behind it. For the list of commands, see
 
 By *layers* this document means:
 
-- **`build.zig`** — the declarative artifact graph: compile, link, test, docs; its only interface is `-D` options.
-- **Bash scripts** (`tests/<area>/*.sh`) — imperative workflows: host checks, external tools, state outside `zig-out/`; they call `zig build` to compile.
-- **Makefile** — a self-documented convenience facade: stable target names, `make help`, variable mapping, aggregation.
+- **`build.zig`**: the declarative artifact graph: compile, link, test, docs; its only interface is `-D` options.
+- **Bash scripts** (`tests/<area>/*.sh`) are imperative workflows: host checks, external tools, state outside `zig-out/`; they call `zig build` to compile.
+- **Makefile** is a self-documented convenience facade: stable target names, `make help`, variable mapping, aggregation.
 
 Three cooperating layers, plus a directory of checkers:
 
@@ -78,7 +78,7 @@ The **E2E suite** fails all three as well: no artifact, results depend on a live
 state, nothing to cache. Its only link to the build system is the binaries it tests.
 
 **Compilers are part of building.** Handing Zig's bitcode to `afl-cc` to instrument and link the fuzz binary
-is still "compile and link", so it stays in `build.zig`; checking that the right `afl-cc` is installed
+is compile and link, so it belongs in `build.zig`; checking that the right `afl-cc` is installed
 (presence, LLVM version parity) is a host check, done by `tests/fuzz/build.sh`.
 
 **Default graph needs only Zig.** `zig build` and `zig build test` configure and
@@ -88,9 +88,8 @@ Linux, macOS and Windows. The fuzz and coverage graphs, and their per-target ste
 Host tools (AFL++, kcov) are never needed to configure the default graph.
 
 **No make-time logic.** `build.zig` describes the graph; it does not run Zig code
-while building. Zig 0.17 enforces this (custom `makeFn` steps were removed by the
-configurer/maker split), but the rule stands on its own: anything that must *do*
-work is either an artifact built by the graph or a script.
+while building. Anything that must *do* work is either an artifact built by the
+graph or a script.
 
 #### Module wiring
 
@@ -172,7 +171,7 @@ Conventions:
    | `e2e*`       | E2E suite, its linter, the test catalog check                     |
    | `manual-*`   | linting of `tests/manual/` scripts                                |
    | `fuzz-*`     | AFL++ build, fuzz binaries, corpus checks, coverage, script lint  |
-   | `makefile-*` | checks on the Makefile itself                                     |
+   | `utility-*`  | checks on the repository's own tooling (Makefile, tools/ scripts) |
    | `lint`       | aggregate of several linters                                      |
 
 5. No logic in recipes: variable mapping and aggregation only. Anything longer than
@@ -183,7 +182,7 @@ Comment block template:
 ```make
 # <one-line summary>
 # Manually:  zig build -Doptimize=ReleaseSafe [-Dtarget=x86_64-linux-musl] [--summary all]
-# Options:   (make vars)  TARGETS="config request"  -> forwarded as positional args
+# Options:   (make vars)  TARGETS="config request"  forwarded as positional args
 #            (direct)     any -D option, see `zig build --help`
 zig-build-safe:
 	zig build -Doptimize=ReleaseSafe
@@ -191,16 +190,20 @@ zig-build-safe:
 
 `Manually:` is required. `Options:` is required when the target reads a make
 variable. Conventions 1, 2 and 4 and the comment block are checked by
-`make makefile-lint`; the naming part of convention 2 is a review rule.
+`make utility-makefile-lint`; the naming part of convention 2 remains a
+review rule.
 
 ### `tools/`: checkers and linters
 
 Every checker and linter lives here, whatever area it covers
 (`check_docstrings.py`, `check_test_count.sh`, `check_test_catalog.sh`,
 `check_suite_registry.sh`, and so on). A checker reads the repository and reports;
-it does not change state or run a workflow. Checkers are called from make targets
-and are not part of any build or test pipeline. `tests/<area>/` holds only the
-workflow scripts of that area and their `lib/`.
+it does not change state or run a workflow. A script that *can* change state is a
+workflow even when its default mode only reports: `tests/fuzz/sanitize_corpus.sh`
+checks corpus filenames but renames them with `--fix`, so it stays next to the
+fuzz workflow it serves. Checkers are called from make targets and are not part
+of any build or test pipeline. `tests/<area>/` holds only the workflow scripts of
+that area and their `lib/`.
 
 ## CI and the layers
 
@@ -220,22 +223,14 @@ pin it.
 Five fuzz/coverage target names must agree between `build.zig` (which derives the
 step names `fuzz-<name>` and `coverage-<name>`, the binary names `zoqa-fuzz-<name>`
 and `zoqa-cov-<name>`, and the harness paths) and the scripts (which check
-user-supplied names and enumerate the full set). Three generations:
+user-supplied names and enumerate the full set).
 
-1. **Hard-coded in both places.** The lists drifted.
-2. **Table in `build.zig` plus a custom step.** A custom `makeFn` step,
-   `list-fuzzy-harnesses`, printed the names, and every fuzz script called
-   `zig build list-fuzzy-harnesses`. One source of truth, but each script call ran
-   the build configurer just to read five strings. Zig 0.17 removed custom steps
-   (the configurer/maker split). Porting it as a reporter executable would compile
-   and run a program on every script call to print the same five strings.
-3. **Committed data file** (decided; lands with the Zig 0.17 migration):
-   `tests/fuzz/targets.txt`, one name per line, blank lines and `#` comment lines
-   ignored, file order = display order. `build.zig` embeds the file and splits it
-   at configure time (reading a tracked file is pure; only make-time execution is
-   forbidden). The scripts read it directly: no `zig` call, and checking a target
-   name works on a machine without Zig. `make fuzz-list` prints it for humans and
-   agents. The `list-fuzzy-harnesses` step is deleted.
+The single source of truth is `tests/fuzz/targets.txt`: one name per line, blank
+lines and `#` comment lines ignored, file order = display order. `build.zig` reads
+the file and splits it at configure time (reading a tracked file is pure; only
+make-time execution is forbidden). The scripts read it directly, so checking a
+target name works on a machine without Zig. `make fuzz-list` prints it for humans
+and agents.
 
 Keeping the file honest:
 
@@ -246,11 +241,6 @@ Keeping the file honest:
   compiler cannot see. A listed name without `corpus_<name>/` is an error. A
   `fuzz_*.zig` or `cov_harness_*.zig` on disk that is not listed is a warning only
   (exit 0).
-
-Lesson: when static data must reach several layers, prefer a committed file that
-each consumer parses natively over a build step that prints it. A build step is a
-runtime bridge between layers; a data file needs no bridge, because every consumer
-reads the same bytes.
 
 ### Entry-point granularity
 

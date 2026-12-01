@@ -15,9 +15,8 @@
 # Requirements:
 #   - vendor/aflplusplus built (see README.md §Setup step 2)
 #   - ./tests/fuzz/build.sh already run (fuzz binaries must exist in zig-out/)
-#   - zig on PATH (target list)
 #
-# Target names come from build.zig (list them with `zig build list-fuzzy-harnesses`);
+# Target names come from tests/fuzz/targets.txt (list them with `make fuzz-list`);
 # what each covers is documented in README.md. Each target <name> uses
 # corpus_<name>/ and zig-out/zoqa-fuzz-<name>.
 
@@ -44,7 +43,7 @@ export PATH="$AFL_DIR:$PATH"
 cd "$ROOT"
 
 # ---------------------------------------------------------------------------
-# Target names come from build.zig (single source of truth). Corpus and
+# Target names come from tests/fuzz/targets.txt (single source of truth). Corpus and
 # binary names follow the convention corpus_<name>/ and zoqa-fuzz-<name>.
 # ---------------------------------------------------------------------------
 TARGET_LIST="$(fuzz_target_names)" || exit 1

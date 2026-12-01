@@ -119,6 +119,8 @@ jobs:
         run: make fuzz-lint
       - name: Check corpus filenames (Windows-safe)
         run: make fuzz-sanitize
+      - name: Run Makefile Structure Check
+        run: make utility-makefile-lint
       # e2e dryrun needs the binary built first
       - name: Build
         run: make zig-build-debug

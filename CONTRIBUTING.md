@@ -21,25 +21,13 @@ make e2e                # full E2E suite (Podman; auto-starts/tears down contain
 
 ### Pre-PR Checklist
 
-All of these must pass before opening a pull request; they mirror the CI gate:
-
-```sh
-make zig-lint             # Zig formatting
-make zig-test-discovery   # test discovery guard (Zig issue #10018)
-make e2e-lint             # E2E script linting
-make manual-lint          # manual script linting
-make fuzz-lint            # fuzz script linting
-make fuzz-sanitize        # corpus filename safety (Windows-safe)
-make zig-build-debug && make e2e-dryrun  # build + E2E dry run
-```
-
-Run additionally when relevant:
-
-```sh
-make zig-doc-lint       # docstring completeness (when adding/changing pub fn)
-make e2e-catalog-lint    # catalog parity (when editing E2E tests)
-make e2e SUITES=core     # quick E2E smoke test
-```
+Everything the CI gate runs must pass before opening a pull request. The
+workflow file [.github/workflows/ci.yml](.github/workflows/ci.yml) is the single
+source of truth for the gate: each step names the exact command it runs. Every
+make target and its options is documented in the [Makefile](Makefile)
+(`make help`). Targets no workflow step invokes are local-only checks; run
+them when relevant (docstring lint when changing `pub fn`, catalog lint when
+editing E2E tests, a quick `SUITES=core` smoke test).
 
 ### Make Targets
 
@@ -58,6 +46,7 @@ Targets are grouped in families by prefix:
 | `e2e*` | Near E2E suite (Podman), its linter and the test catalog check |
 | `manual-*` | Linting of the `tests/manual/` scripts |
 | `fuzz-*` | AFL++ fuzz build, corpus filename check, kcov coverage, script lint |
+| `utility-*` | Linting of the repository's own tooling (Makefile, `tools/` scripts) |
 | `lint` | Aggregate of several linters |
 
 Why the build system has these layers, and where a new feature belongs:
@@ -139,18 +128,10 @@ make zig-doc-lint WITH_PRIVATE=1   # also include private functions
 
 ## CI Compliance: GitHub Checks at Every PR
 
-`.github/workflows/ci.yml` defines four required jobs:
-
-| Job | Runner | Commands |
-|---|---|---|
-| `lint` | ubuntu | `make zig-lint` |
-| `build-and-test` | ubuntu + macos + windows | `zig build --summary all`, `zig build test --summary all` |
-| `cross-compile` | ubuntu | Cross-compile for 6 targets (x86_64/aarch64 × linux-musl / macos / windows) |
-| `tests-check` | ubuntu | `make e2e-lint`, `make manual-lint`, `make fuzz-lint`, `make fuzz-sanitize`, `make zig-build-debug`, `make e2e-dryrun`, `make zig-test-discovery` |
-
-The `ci` aggregation job is the required status check for branch protection.
-
-**Not gated in CI (local only):** `make e2e` (full suite requires Podman), `make e2e-catalog-lint`, `make zig-doc-lint`.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) defines the required jobs;
+each step names the exact command it runs, so the workflow file is the single
+source of truth for what is gated. The `ci` aggregation job is the required
+status check for branch protection.
 
 
 ## Creating a Release

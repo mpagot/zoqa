@@ -123,7 +123,7 @@ make fuzz-build
 ./tests/fuzz/build.sh
 # Produces all the test binaries in zig-out/
 
-# Build only specific targets (valid names: `zig build list-fuzzy-harnesses`)
+# Build only specific targets (valid names: `make fuzz-list`)
 make fuzz-build TARGETS=config
 make fuzz-build-pcguard TARGETS="config request"
 ```
@@ -149,17 +149,19 @@ immunity to the bitcode miscompilation bug (see
 # From the project root
 make fuzz-build-pcguard
 # Or directly:
-PCGUARD=1 ./tests/fuzz/build.sh
+./tests/fuzz/build.sh --pcguard
 ```
 
 ##### CmpLog variant (pcguard only)
 
-With `CMPLOG=1`, an additional `<name>-cmplog` binary is built per target
+With `--cmplog`, an additional `<name>-cmplog` binary is built per target
 (using `.fuzz = true`, which enables Zig's comparison-tracking hooks). Use it
 as the `-c` argument to `afl-fuzz` for a CmpLog secondary node:
 
 ```sh
 make fuzz-build-pcguard CMPLOG=1
+# Or directly:
+./tests/fuzz/build.sh --pcguard --cmplog
 # Produces zoqa-fuzz-<target> and zoqa-fuzz-<target>-cmplog
 
 # Example afl-fuzz invocation with CmpLog:
@@ -187,7 +189,7 @@ make fuzz-build-pcguard AFL_DIR=/path/to/aflplusplus
 
 # Or running the build script directly:
 AFL_DIR=/path/to/aflplusplus ./tests/fuzz/build.sh
-AFL_DIR=/path/to/aflplusplus PCGUARD=1 ./tests/fuzz/build.sh
+AFL_DIR=/path/to/aflplusplus ./tests/fuzz/build.sh --pcguard
 ```
 
 ## Workflow
@@ -216,10 +218,6 @@ must already exist (`./tests/fuzz/build.sh <target>` or
 
 # Resume a prior campaign
 ./tests/fuzz/run.sh config --continue
-
-# Or via the Makefile:
-make fuzz-run TARGET=config
-make fuzz-run TARGET=config CONTINUE=1
 ```
 
 The script sets `AFL_SKIP_CPUFREQ=1` and `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1`
