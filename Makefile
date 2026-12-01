@@ -1,12 +1,15 @@
 # Convenience targets wrapping the standard Zig and Bash commands.
 # All targets are documented below; run `make help` for a quick reference.
 #
-# TODO: add a `fuzz` target once the AFL++ workflow is stable enough to drive
-#       from here (see tests/fuzz/README.md for the current manual workflow).
+# The fuzz family wraps the batch stages of the pipeline (build, coverage,
+# checks). The campaign stage (tests/fuzz/run.sh) is intentionally not
+# wrapped: it is interactive and long-running, and its preconditions
+# (minimised corpus via cmin.sh) are managed by the pipeline scripts.
 
-.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint manual-lint fuzz-lint fuzz-sanitize lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build fuzz-run
+.PHONY: help zig-build-debug zig-build-release zig-build-safe zig-test zig-test-discovery zig-lint zig-docs zig-docs-check zig-doc-lint zig-docs-serve e2e e2e-keep e2e-dryrun e2e-lint e2e-catalog-lint e2e-list manual-lint fuzz-lint fuzz-list fuzz-sanitize lint utility-makefile-lint utility-tools-lint fuzz-afl-build fuzz-build fuzz-build-pcguard fuzz-cov fuzz-cov-build
 
-# Default target
+# Print this target index (the self-documenting facade).
+# Manually:  make help
 help:
 	@echo "Usage: make <target>"
 	@echo ""
@@ -39,7 +42,9 @@ help:
 	@echo " "
 	@echo "  manual-lint     Run bash -n and shellcheck on manual test scripts."
 	@echo " "
-	@echo "  fuzz-lint       Run bash -n and shellcheck on tests/fuzz/ scripts."
+	@echo "  fuzz-lint       Run bash -n and shellcheck on tests/fuzz/ scripts,"
+	@echo "                      plus the targets.txt registry check."
+	@echo "  fuzz-list       List valid TARGETS= values (one per line)."
 	@echo "  fuzz-afl-build  Build vendor/aflplusplus against the LLVM version matching Zig (UPDATE=1 pulls AFL++ stable)."
 	@echo "  fuzz-build      Build the fuzzy app (bitcode path; requires matching LLVM)."
 	@echo "                      Optional: ALLOW_LLVM_MISMATCH=1  bypass the version check."
@@ -55,26 +60,35 @@ help:
 	@echo "              Optional: PARALLEL=1   run the kcov phase concurrently."
 	@echo "  fuzz-cov-build  Compile the coverage executables only (no kcov run)."
 	@echo "                      Optional: TARGETS=\"config request\""
-	@echo "  fuzz-run        Run an afl-fuzz campaign (never builds)."
-	@echo "                      Required: TARGET=config"
-	@echo "                      Optional: CONTINUE=1   resume a prior campaign."
-	@echo "                      Binaries must exist: run 'make fuzz-build' first."
 	@echo " "
+	@echo "  utility-makefile-lint Check the Makefile itself (.PHONY, help,"
+	@echo "                      family prefixes, option variables)."
+	@echo "  utility-tools-lint    Run bash -n and shellcheck on tools/ scripts."
 	@echo " "
-	@echo "  lint        Run zig-lint, e2e-lint, manual-lint and fuzz-lint (not e2e-catalog-lint)."
+	@echo "  lint        Run zig-lint, e2e-lint, manual-lint, fuzz-lint,"
+	@echo "              utility-makefile-lint and utility-tools-lint, plus the"
+	@echo "              no-make-in-scripts check (not e2e-catalog-lint)."
 
+# Build the zoqa executable and static library in Debug mode.
+# Manually:  zig build
 zig-build-debug:
 	zig build
 
+# Build with ReleaseFast optimizations and stripped symbols.
+# Manually:  zig build -Doptimize=ReleaseFast -Dstrip=true
 zig-build-release:
 	zig build -Doptimize=ReleaseFast -Dstrip=true
 
-# Optimized, but overflow / bounds / null-unwrap checks still panic instead of
-# becoming undefined behaviour. Useful for long real-server runs (e.g. o3
-# downloads) where Debug is too slow and ReleaseFast would hide a bug.
+# Build with ReleaseSafe: optimized, but overflow / bounds / null-unwrap checks
+# still panic instead of becoming undefined behaviour. Useful for long
+# real-server runs (e.g. o3 downloads) where Debug is too slow and ReleaseFast
+# would hide a bug; symbols kept for stack traces.
+# Manually:  zig build -Doptimize=ReleaseSafe
 zig-build-safe:
 	zig build -Doptimize=ReleaseSafe
 
+# Run all Zig unit tests (after the discovery guard below).
+# Manually:  zig build test --summary all
 zig-test: zig-test-discovery
 	zig build test --summary all
 
@@ -82,9 +96,12 @@ zig-test: zig-test-discovery
 # runner. Catches Zig's lazy-analysis silently dropping test blocks in files
 # that are imported but never fully analyzed (issue #10018). Runs `zig build
 # test` internally as part of the check.
+# Manually:  ./tools/check_test_count.sh .
 zig-test-discovery:
 	./tools/check_test_count.sh .
 
+# Check Zig source formatting with `zig fmt --check`.
+# Manually:  zig fmt --check src/ build.zig tests/fuzz/
 zig-lint:
 	@echo "==> zig fmt --check src/ build.zig tests/fuzz/"
 	@zig fmt --check src/ build.zig tests/fuzz/
@@ -93,13 +110,13 @@ zig-lint:
 # -----------------------------------------------------------------------------
 # Docstring completeness check
 # -----------------------------------------------------------------------------
-# Check that every pub/export fn declaration in src/*.zig has a complete /// doc
-# comment (summary, Arguments:, Returns:, Errors: as appropriate).
-# Optional: pass WITH_PRIVATE=1 to also check private functions.
-#   make zig-doc-lint
-#   make zig-doc-lint WITH_PRIVATE=1
 DOCSTRING_FLAGS := $(if $(WITH_PRIVATE),--with-private,)
 
+# Check that every pub/export fn declaration in src/*.zig has a complete ///
+# doc comment (summary, Arguments:, Returns:, Errors: as appropriate).
+# Manually:  python3 tools/check_docstrings.py [--with-private] .
+# Options:   (make vars)  WITH_PRIVATE=1     adds --with-private (private fns too)
+#            (internal)   DOCSTRING_FLAGS   flags passed to the checker
 zig-doc-lint:
 	@echo "==> docstring completeness check"
 	@python3 tools/check_docstrings.py $(DOCSTRING_FLAGS) .
@@ -108,17 +125,21 @@ zig-doc-lint:
 # -----------------------------------------------------------------------------
 # Documentation generation
 # -----------------------------------------------------------------------------
+
+# Generate the API documentation (output: zig-out/docs/).
+# Manually:  zig build docs
 zig-docs:
 	@echo "==> generating API documentation"
 	@zig build docs
 	@echo "==> docs available at zig-out/docs/"
 
-# Build docs and verify the emitted output is non-empty. Guards against a
+# Generate docs and verify the emitted output is non-empty. Guards against a
 # "successful" build that produced an effectively empty symbol tree: the WASM
 # front end derives each module's root from `<module>/root.zig` or
 # `<module>/<module>.zig` inside sources.tar, so a rename breaking that naming
 # rule (or a source file missing its trailing newline) yields a docs site with
 # no declarations. Neither failure is caught by the docstring format linter.
+# Manually:  zig build docs && test -f zig-out/docs/index.html && test -f zig-out/docs/sources.tar && tar tf zig-out/docs/sources.tar | grep -qx 'zoqa/root.zig'
 zig-docs-check: zig-docs
 	@echo "==> verifying emitted docs"
 	@test -f zig-out/docs/index.html
@@ -126,6 +147,8 @@ zig-docs-check: zig-docs
 	@tar tf zig-out/docs/sources.tar | grep -qx 'zoqa/root.zig'
 	@echo "==> zig-docs-check passed"
 
+# Generate docs and serve them at http://localhost:8080.
+# Manually:  zig build docs && cd zig-out/docs && python3 -m http.server 8080
 zig-docs-serve: zig-docs
 	@echo "==> serving docs at http://localhost:8080 (Ctrl+C to stop)"
 	@cd zig-out/docs && python3 -m http.server 8080
@@ -146,12 +169,24 @@ ifdef E2E_STORAGE_KEEP_FREE_RATIO
 export E2E_STORAGE_KEEP_FREE_RATIO
 endif
 
+# Run the full E2E suite: deploy the openQA container, run the tests, tear down.
+# Requires zig-out/bin/zoqa to exist (build first).
+# Manually:  ./tests/e2e/run.sh [--suites "core,auth"]
+# Options:   (make vars)  SUITES="core,auth"   becomes --suites "core,auth"
+#                        SUITES=              becomes --suites "" (deploy only)
+#            (direct)     E2E_STORAGE_KEEP_FREE_RATIO=<ratio>  (0 disables)
 e2e:
 	./tests/e2e/run.sh $(E2E_SUITES_ARG)
 
+# Run the full E2E suite and keep the container alive afterwards.
+# Manually:  ./tests/e2e/run.sh --keep-container [--suites "core,auth"]
+# Options:   (make vars)  SUITES=  becomes --suites (SUITES= deploys only)
 e2e-keep:
 	./tests/e2e/run.sh --keep-container $(E2E_SUITES_ARG)
 
+# Simulate an E2E run without starting the container.
+# Manually:  ./tests/e2e/run.sh --dryrun [--suites "core,auth"]
+# Options:   (make vars)  SUITES=  becomes --suites (SUITES= deploys only)
 e2e-dryrun:
 	./tests/e2e/run.sh --dryrun $(E2E_SUITES_ARG)
 
@@ -184,14 +219,24 @@ E2E_SCRIPTS := \
 	tests/e2e/tests_perf.sh \
 	tests/e2e/tests_stress.sh
 
+# Validate E2E test prefixes and the test catalog.
+# Manually:  bash tools/check_test_catalog.sh
 e2e-catalog-lint:
 	@echo "==> test prefix and catalog validation"
 	@bash tools/check_test_catalog.sh
 	@echo "==> e2e-catalog-lint passed"
 
+# List valid SUITES= values (one per line).
+# Manually:  ls tests/e2e/tests_*.sh | sed 's|tests/e2e/tests_||;s|\.sh||'
 e2e-list:
 	@ls tests/e2e/tests_*.sh | sed 's|tests/e2e/tests_||;s|\.sh||'
 
+# Run bash -n, shellcheck, py_compile (fixtures) and the suite registry check
+# on all E2E scripts.
+# Manually:  for f in tests/e2e/*.sh; do bash -n "$f"; done && shellcheck tests/e2e/*.sh
+#            && python3 -m py_compile tests/e2e/fixtures/faultproxy.py
+#            && bash tools/check_suite_registry.sh
+# Options:   (internal)  E2E_SCRIPTS  script list defined above
 e2e-lint:
 	@echo "==> bash -n syntax check"
 	@for f in $(E2E_SCRIPTS); do \
@@ -216,6 +261,9 @@ MANUAL_SCRIPTS := \
 	tests/manual/test_perf_details.sh \
 	tests/manual/test_schedule_monitor.sh
 
+# Run bash -n and shellcheck on the manual test scripts (tests/manual/).
+# Manually:  for f in tests/manual/*.sh; do bash -n "$f"; done && shellcheck -x tests/manual/*.sh
+# Options:   (internal)  MANUAL_SCRIPTS  script list defined above
 manual-lint:
 	@echo "==> bash -n syntax check"
 	@for f in $(MANUAL_SCRIPTS); do \
@@ -228,52 +276,56 @@ manual-lint:
 # -----------------------------------------------------------------------------
 # Fuzz
 # -----------------------------------------------------------------------------
+
 # Rebuild vendor/aflplusplus against Zig's LLVM major version.
-#   make fuzz-afl-build             # rebuild the current checkout
-#   make fuzz-afl-build UPDATE=1    # pull AFL++ 'stable' first
+# Manually:  ./tests/fuzz/build_afl.sh [--update]
+# Options:   (make vars)  UPDATE=1      adds --update (pull AFL++ 'stable' first)
+#            (env)        AFL_DIR=<dir> forwarded as AFL_DIR
 fuzz-afl-build:
 	AFL_DIR="$(AFL_DIR)" ./tests/fuzz/build_afl.sh $(if $(filter 1,$(UPDATE)),--update,)
 
-#   make fuzz-build                      # all targets
-#   make fuzz-build TARGETS=config       # single target
-#   make fuzz-build TARGETS="config request"
+# Build the fuzz binaries through afl-cc bitcode (requires a matching LLVM).
+# Manually:  ./tests/fuzz/build.sh [TARGET...]
+# Options:   (make vars)  TARGETS="config request"   supplies the positional target list
+#                        ALLOW_LLVM_MISMATCH=1       bypasses the LLVM version check
+#            (env)        AFL_DIR=<dir>              forwarded as AFL_DIR
 fuzz-build:
 	AFL_DIR="$(AFL_DIR)" ZOQA_FUZZ_ALLOW_LLVM_MISMATCH="$(ALLOW_LLVM_MISMATCH)" ./tests/fuzz/build.sh $(TARGETS)
 
-# Build fuzz binaries using Zig's own trace-pc-guard instrumentation.
-# No LLVM version match required (no bitcode handoff to afl-cc).
-#   make fuzz-build-pcguard                       # pcguard only
-#   make fuzz-build-pcguard CMPLOG=1              # also build -cmplog variants
-#   make fuzz-build-pcguard TARGETS=request       # single target
+# Build the fuzz binaries with Zig trace-pc-guard (no LLVM match required).
+# Manually:  ./tests/fuzz/build.sh --pcguard [--cmplog] [TARGET...]
+# Options:   (make vars)  CMPLOG=1                   adds --cmplog (also -cmplog variants)
+#                        TARGETS="config request"   supplies the positional target list
+#            (env)        AFL_DIR=<dir>              forwarded as AFL_DIR
 fuzz-build-pcguard:
-	AFL_DIR="$(AFL_DIR)" PCGUARD=1 CMPLOG="$(CMPLOG)" ./tests/fuzz/build.sh $(TARGETS)
+	AFL_DIR="$(AFL_DIR)" ./tests/fuzz/build.sh --pcguard $(if $(filter 1,$(CMPLOG)),--cmplog,) $(TARGETS)
 
+# Check that corpus filenames are Windows-safe (no colons).
+# Manually:  ./tests/fuzz/sanitize_corpus.sh   (--fix renames instead of reporting)
 fuzz-sanitize:
 	./tests/fuzz/sanitize_corpus.sh
 
-# kcov coverage over the fuzz corpora. Never builds: the zoqa-cov-* binaries
-# must already exist (make fuzz-cov-build). Requires kcov on PATH unless
-# REPORT_ONLY=1.
-#   make fuzz-cov                    # all targets
-#   make fuzz-cov TARGETS=config     # single target
-#   make fuzz-cov REPORT_ONLY=1      # re-analyse existing data only
-#   make fuzz-cov PARALLEL=1         # run the kcov phase concurrently
+# Run kcov coverage over the fuzz corpora and analyse it (never builds).
+# Requires the zoqa-cov-* binaries (make fuzz-cov-build) and kcov on PATH
+# unless REPORT_ONLY=1.
+# Manually:  ./tests/fuzz/run.sh --cov [--report-only] [--parallel] [TARGET...]
+# Options:   (make vars)  TARGETS="config request"  supplies the positional target list
+#                        REPORT_ONLY=1              adds --report-only
+#                        PARALLEL=1                adds --parallel
 fuzz-cov:
 	./tests/fuzz/run.sh --cov $(if $(REPORT_ONLY),--report-only,) $(if $(PARALLEL),--parallel,) $(TARGETS)
 
 # Compile the coverage executables only (no kcov run, no kcov required).
-#   make fuzz-cov-build
-#   make fuzz-cov-build TARGETS=config
+# Manually:  ./tests/fuzz/build.sh --cov [TARGET...]
+# Options:   (make vars)  TARGETS="config request"  supplies the positional target list
 fuzz-cov-build:
 	./tests/fuzz/build.sh --cov $(TARGETS)
 
-# Run one afl-fuzz campaign. Never builds: the zoqa-fuzz-* binary must
-# already exist (make fuzz-build).
-#   make fuzz-run TARGET=config
-#   make fuzz-run TARGET=config CONTINUE=1
-fuzz-run:
-	@test -n "$(TARGET)" || { echo "error: TARGET=<name> is required (see 'zig build list-fuzzy-harnesses')"; exit 1; }
-	./tests/fuzz/run.sh $(TARGET) $(if $(filter 1,$(CONTINUE)),--continue,)
+# List valid TARGETS= values (one per line), from tests/fuzz/targets.txt.
+# $$ is deliberate: make expands one $ before grep sees the regex.
+# Manually:  grep -vE '^[[:space:]]*(#|$)' tests/fuzz/targets.txt
+fuzz-list:
+	@grep -vE '^[[:space:]]*(#|$$)' tests/fuzz/targets.txt
 
 # -----------------------------------------------------------------------------
 # Linting  bash syntax check + shellcheck on fuzz harness scripts
@@ -286,8 +338,13 @@ FUZZ_SCRIPTS := \
 	tests/fuzz/lib/common.sh \
 	tests/fuzz/lib/cov_report.sh \
 	tests/fuzz/run.sh \
-	tests/fuzz/sanitize_corpus.sh
+	tests/fuzz/sanitize_corpus.sh \
+	tools/check_fuzz_registry.sh
 
+# Run bash -n, shellcheck and the targets.txt registry check on the fuzz
+# scripts.
+# Manually:  for f in tests/fuzz/*.sh tests/fuzz/lib/*.sh; do bash -n "$f"; done && shellcheck tests/fuzz/*.sh tests/fuzz/lib/*.sh tools/check_fuzz_registry.sh && bash tools/check_fuzz_registry.sh
+# Options:   (internal)  FUZZ_SCRIPTS  script list defined above
 fuzz-lint:
 	@echo "==> bash -n syntax check"
 	@for f in $(FUZZ_SCRIPTS); do \
@@ -295,23 +352,51 @@ fuzz-lint:
 	done
 	@echo "==> shellcheck"
 	@shellcheck $(FUZZ_SCRIPTS)
-	# Registry contract: build.zig is the single source of truth for target
-	# names, and scripts must reject unknown targets with that list.
-	# One logical line: each recipe line runs in its own shell, so the
-	# variable set here must be consumed in the same line. paste joins the
-	# one-name-per-line output into a single line for an exact grep match.
-	@targets=$$(zig build list-fuzzy-harnesses 2>/dev/null | paste -sd' ' -); \
-	if [ -z "$$targets" ]; then \
-		echo "  FAIL: 'zig build list-fuzzy-harnesses' produced no output"; exit 1; \
-	elif ./tests/fuzz/run.sh bogus 2>&1 | grep -qF "Valid targets: $$targets"; then \
-		echo "  OK  registry (unknown target rejected with the build.zig list)"; \
-	else \
-		echo "  FAIL: run.sh did not reject 'bogus' with the build.zig list"; exit 1; \
-	fi
+	@echo "==> fuzz registry check"
+	@bash tools/check_fuzz_registry.sh
 	@echo "==> fuzz-lint passed"
+
+# -----------------------------------------------------------------------------
+# Linting  the repository's own tooling (Makefile, tools/ scripts)
+# -----------------------------------------------------------------------------
+TOOLS_SCRIPTS := \
+	tools/check_fuzz_registry.sh \
+	tools/check_no_make_in_scripts.sh \
+	tools/check_suite_registry.sh \
+	tools/check_test_catalog.sh \
+	tools/check_test_count.sh \
+	tools/gen_changelog_entry.sh
+
+# Validate the Makefile: .PHONY, `make help`, family prefixes, UPPER_CASE
+# option variables (~3 or fewer per target), and the comment-block template.
+# Manually:  python3 tools/check_makefile.py
+utility-makefile-lint:
+	@echo "==> Makefile structure check"
+	@python3 tools/check_makefile.py
+	@echo "==> utility-makefile-lint passed"
+
+# Run bash -n and shellcheck on the tools/ scripts.
+# Manually:  for f in tools/*.sh; do bash -n "$f"; done && shellcheck tools/*.sh
+# Options:   (internal)  TOOLS_SCRIPTS  script list defined above
+utility-tools-lint:
+	@echo "==> bash -n syntax check"
+	@for f in $(TOOLS_SCRIPTS); do \
+		bash -n "$$f" && echo "  OK  $$f" || echo "  FAIL $$f"; \
+	done
+	@echo "==> shellcheck"
+	@shellcheck $(TOOLS_SCRIPTS)
+	@echo "==> utility-tools-lint passed"
 
 # -----------------------------------------------------------------------------
 # Aggregate lint target
 # -----------------------------------------------------------------------------
-lint: zig-lint e2e-lint manual-lint fuzz-lint
+
+# Aggregate linter: runs zig-lint, e2e-lint, manual-lint, fuzz-lint,
+# utility-makefile-lint and utility-tools-lint, then the no-make-in-scripts
+# check (not e2e-catalog-lint, which is a local-only check).
+# Manually:  run each listed target's Manual command, then
+#            bash tools/check_no_make_in_scripts.sh
+lint: zig-lint e2e-lint manual-lint fuzz-lint utility-makefile-lint utility-tools-lint
+	@echo "==> scripts must not invoke the repository Makefile"
+	@bash tools/check_no_make_in_scripts.sh
 	@echo "==> all linters passed"

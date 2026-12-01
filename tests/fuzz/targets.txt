@@ -1,0 +1,21 @@
+# Fuzz/coverage target registry - single source of truth for target names.
+#
+# One name per line. Blank lines and lines starting with '#' are ignored;
+# file order is display order (scripts print names in this order).
+#
+# Every name derives its paths by convention:
+#   fuzz harness      tests/fuzz/fuzz_<name>.zig
+#   coverage harness  tests/fuzz/cov_harness_<name>.zig
+#   fuzz binary       zoqa-fuzz-<name>
+#   coverage binary   zoqa-cov-<name>
+#   corpus directory  tests/fuzz/corpus_<name>/
+#
+# Kept honest by tools/check_fuzz_registry.sh (run via `make fuzz-lint`): a
+# listed name without corpus_<name>/ is an error; a fuzz_*.zig or
+# cov_harness_*.zig on disk that is not listed is a warning. List the names
+# with `make fuzz-list`.
+config
+request
+execute
+schedule
+clone_job

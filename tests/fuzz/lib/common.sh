@@ -31,17 +31,17 @@ is_target() {
 	return 1
 }
 
-# Print the fuzz/coverage target names from build.zig (single source of
-# truth), one per line. Runs zig from $ROOT so the caller's cwd does not
-# matter. Callers capture the output into their own array, e.g.:
+# Print the fuzz/coverage target names from tests/fuzz/targets.txt (single
+# source of truth), one per line. No zig required. Callers capture the
+# output into their own array, e.g.:
 #   TARGET_LIST="$(fuzz_target_names)" || exit 1
 #   mapfile -t ALL_TARGETS <<<"$TARGET_LIST"
-# Prints an error and returns 1 if zig is missing or the list is empty.
+# Prints an error and returns 1 if the registry file is missing or empty.
 fuzz_target_names() {
 	local list
-	list="$(cd "$ROOT" && zig build list-fuzzy-harnesses 2>/dev/null)"
+	list="$(grep -vE '^[[:space:]]*(#|$)' "$FUZZ_DIR/targets.txt" 2>/dev/null)"
 	if [[ -z "$list" ]]; then
-		echo "error: 'zig build list-fuzzy-harnesses' produced no output (is zig on PATH?)" >&2
+		echo "error: tests/fuzz/targets.txt is missing or empty" >&2
 		return 1
 	fi
 	printf '%s\n' "$list"
