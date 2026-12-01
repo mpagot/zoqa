@@ -124,6 +124,10 @@ zig build -Doptimize=ReleaseSafe
 
 The binaries are at `zig-out/bin/zoqa` and `zig-out/bin/zoqa-clone-job`.
 
+How the build system is organized - the three layers (Makefile, shell scripts,
+`build.zig`), where new features go, and the design decisions behind it:
+[docs/BUILDSYSTEM.md](docs/BUILDSYSTEM.md).
+
 
 ## Project status
 

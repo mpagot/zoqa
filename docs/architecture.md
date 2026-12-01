@@ -119,6 +119,12 @@ build.zig:
   clone_exe             -> src/clone_job_main.zig    [imports: zoqa, arg_match, cli_env]
 ```
 
+Fuzz and coverage harnesses (`tests/fuzz/`) import `zoqa`; the `request` harness
+additionally imports `main` because the CLI logic it fuzzes still lives in
+`src/main.zig` (planned: extract the CLI logic into its own module).
+
+How the build system is layered (make / scripts / `build.zig`): see [BUILDSYSTEM.md](BUILDSYSTEM.md).
+
 ---
 
 ## Module Dependency Graph
