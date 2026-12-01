@@ -4,9 +4,9 @@ This document catalogs every known behavioral difference between the Zig
 implementation (`zoqa` / `zoqa-clone-job`) and the upstream Perl reference
 clients (`openqa-cli` / `openqa-clone-job`).
 
-It was compiled by grepping `ideas/SPEC.md`, the code comments in `src/`, and
-the end-to-end suite in `tests/e2e/`. Each entry cites its authoritative source
-so it can be re-verified.
+It was compiled by grepping the functional spec (`SPEC.md`), the code comments in
+`src/`, and the end-to-end suite in `tests/e2e/`. Each entry cites its
+authoritative source so it can be re-verified.
 
 **Guiding principle** ([[feedback_perl_parity_scope]]): the upstream Perl client
 is the behavioral oracle for *user-visible behavior only*; internal

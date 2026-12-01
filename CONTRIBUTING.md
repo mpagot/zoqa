@@ -60,6 +60,9 @@ Targets are grouped in families by prefix:
 | `fuzz-*` | AFL++ fuzz build, corpus filename check, kcov coverage, script lint |
 | `lint` | Aggregate of several linters |
 
+Why the build system has these layers, and where a new feature belongs:
+[docs/BUILDSYSTEM.md](docs/BUILDSYSTEM.md).
+
 ### Testing
 
 #### Unit Tests
