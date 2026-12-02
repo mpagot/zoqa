@@ -1171,6 +1171,7 @@ fn fetchAssetSize(
 /// remainder via GET /tests/{id}/asset/{type}/{filename}.
 ///
 /// Parameters:
+/// - `fs`: Filesystem backend (see `fs_utils`) for directories and asset files.
 /// - `gpa`: General-purpose allocator for path construction and HTTP I/O.
 /// - `client`: HTTP client instance (shared across requests).
 /// - `assets`: Slice of asset entries collected during the dependency walk.
@@ -1188,6 +1189,7 @@ fn fetchAssetSize(
 /// - `show_progress`: When `true`, renders a progress meter on stderr for
 ///   each asset download.
 fn downloadAssets(
+    fs: anytype,
     gpa: std.mem.Allocator,
     client: *std.http.Client,
     assets: []const zoqa.clone_job.AssetEntry,
@@ -1258,7 +1260,7 @@ fn downloadAssets(
         defer gpa.free(dest_path);
 
         // Create parent directories
-        std.fs.cwd().makePath(dest_dir) catch |err| {
+        fs.makePath(dest_dir) catch |err| {
             printStderr("Error: failed to create directory '{s}': {s}\n", .{ dest_dir, @errorName(err) });
             std.process.exit(1);
         };
@@ -1280,7 +1282,7 @@ fn downloadAssets(
         // Required to retry a mid-transfer TCP reset without concatenating
         // partial bodies (e2e CLO-98/99) and it deletes the file on any
         // terminal failure, so no partial/leftover file is left behind.
-        const stream_result = zoqa.openQADownloadToFile(from_url, dl_path, dest_path, .{
+        const stream_result = zoqa.openQADownloadToFile(fs, from_url, dl_path, dest_path, .{
             .allocator = gpa,
             .credentials = from_creds,
             .quiet = !verbose,
@@ -1293,7 +1295,7 @@ fn downloadAssets(
                 .label = basename,
                 .out = &stderr_w.interface,
             } else null,
-        }, client, zoqa.fs_utils.RealFileBackend) catch |err| {
+        }, client) catch |err| {
             // Connection error, mid-stream reset, or HTML challenge on asset that survived all retries;
             // the helper has already removed any partial file.
             if (err == error.UnexpectedHtmlResponse) {
@@ -1352,6 +1354,10 @@ pub fn main(init: std.process.Init) !void {
     try cli_env.resolve(gpa, init.environ_map, &env);
     defer env.deinit(gpa);
 
+    // Filesystem backend for asset downloads and credential lookups.
+    // Rooted at the current working directory.
+    const fs = zoqa.fs_utils.RealFs.init(init.io);
+
     if (args.help) {
         printHelp(false);
         return;
@@ -1398,6 +1404,7 @@ pub fn main(init: std.process.Init) !void {
     // Credentials
     // Resolve credentials for source (from_url) and destination (host_url).
     const from_creds = cli_env.resolveCredentials(
+        fs,
         gpa,
         resolved.from_url,
         args.apikey,
@@ -1424,6 +1431,7 @@ pub fn main(init: std.process.Init) !void {
             };
         } else break :blk null;
     } else try cli_env.resolveCredentials( // TODO: why two near consecutive calls to cli_env.resolveCredentials? They only use different value for the host_url argument. Why one use try and one use catch?
+        fs,
         gpa,
         resolved.host_url,
         args.apikey,
@@ -1609,6 +1617,7 @@ pub fn main(init: std.process.Init) !void {
         defer if (sharedir_factory) |s| gpa.free(s);
         const asset_dir = args.dir orelse sharedir_factory orelse "/var/lib/openqa/share/factory";
         downloadAssets(
+            fs,
             gpa,
             &client,
             walk_result.assets.items,

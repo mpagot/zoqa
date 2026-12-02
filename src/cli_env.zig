@@ -9,6 +9,7 @@
 const std = @import("std");
 const zoqa = @import("zoqa");
 const config = zoqa.config;
+const fs_utils = zoqa.fs_utils;
 
 /// All process-level environment variables consumed by openQA CLI tools.
 ///
@@ -192,6 +193,8 @@ pub const RetryConfig = struct {
 /// environment variables > `~/.config/openqa/client.conf` config file.
 ///
 /// Parameters:
+///   - `fs`: filesystem backend satisfying the `fs_utils` contract; used to
+///     read candidate config files.
 ///   - `allocator`: General-purpose allocator for config file I/O and result duplication.
 ///   - `host_url`: The resolved base URL of the target host (used to extract hostname for config lookup).
 ///   - `cli_key`: API key from CLI `--apikey` flag, or `null`.
@@ -208,6 +211,7 @@ pub const RetryConfig = struct {
 ///   - `OutOfMemory` allocator failure.
 ///   - Any OS error from `config.findCredentials`.
 pub fn resolveCredentials(
+    fs: anytype,
     allocator: std.mem.Allocator,
     host_url: []const u8,
     cli_key: ?[]const u8,
@@ -219,7 +223,7 @@ pub fn resolveCredentials(
 ) !?config.Credentials {
     const hostname = hostnameFromUrl(host_url);
 
-    const conf_creds = try config.findCredentials(allocator, hostname, openqa_config_dir, home_dir);
+    const conf_creds = try config.findCredentials(fs, allocator, hostname, openqa_config_dir, home_dir);
     defer if (conf_creds) |c| c.deinit();
 
     return try config.mergeCredentials(
@@ -233,7 +237,11 @@ pub fn resolveCredentials(
 test "resolveCredentials: all null returns null" {
     // Hostname won't match any real config file:
     // ensures config-file lookup also returns null so the overall result is null.
+    // The empty MemoryFs makes the config-file layer miss deterministically.
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         null,
@@ -247,7 +255,10 @@ test "resolveCredentials: all null returns null" {
 }
 
 test "resolveCredentials: env key+secret returned when cli absent" {
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         null,
@@ -264,7 +275,10 @@ test "resolveCredentials: env key+secret returned when cli absent" {
 }
 
 test "resolveCredentials: cli key+secret takes priority over env" {
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         "clikey",
@@ -282,7 +296,10 @@ test "resolveCredentials: cli key+secret takes priority over env" {
 
 test "resolveCredentials: cli key mixed with env secret" {
     // Each field resolved independently: key from CLI, secret from env.
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         "clikey",
@@ -299,7 +316,10 @@ test "resolveCredentials: cli key mixed with env secret" {
 }
 
 test "resolveCredentials: key without secret returns null" {
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         null,
@@ -313,7 +333,10 @@ test "resolveCredentials: key without secret returns null" {
 }
 
 test "resolveCredentials: secret without key returns null" {
+    var mfs = fs_utils.MemoryFs.init(std.testing.allocator);
+    defer mfs.deinit();
     const creds = try resolveCredentials(
+        &mfs,
         std.testing.allocator,
         "http://no.such.host.for.testing.invalid",
         null,

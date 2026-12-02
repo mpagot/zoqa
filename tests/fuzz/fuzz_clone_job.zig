@@ -123,7 +123,7 @@ const FuzzFileSink = struct {
         return self.write_error;
     }
 
-    pub fn updateTimes(self: *FuzzFileSink, _: u64, _: u64) !void {
+    pub fn touchNow(self: *FuzzFileSink) !void {
         self.updated = true;
     }
 
@@ -395,14 +395,14 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
                 },
             }
 
-            const download_res = zoqa.openQADownloadToFile(FROM_URL, dl_path, dest_path, .{
+            const download_res = zoqa.openQADownloadToFile(&backend, FROM_URL, dl_path, dest_path, .{
                 .allocator = allocator,
                 .credentials = null,
                 .quiet = true,
                 .retries = 1,
                 .retry_sleep_s = 0,
                 .allow_lengthless = false,
-            }, &client, &backend);
+            }, &client);
 
             switch (mode) {
                 0 => {

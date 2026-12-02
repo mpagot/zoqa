@@ -9,8 +9,8 @@ pub fn main() !void {
     try cov_runner.run(allocator, args, init, runSeed);
 }
 
-// Required so the harness populates `tmp_param_path` and rewrites
-// --param-file arguments correctly. Runs once before the first seed.
+// Required so the harness creates the in-memory param file store and
+// --param-file arguments resolve correctly. Runs once before the first seed.
 fn init() void {
     fuzz_request.zig_fuzz_init();
 }

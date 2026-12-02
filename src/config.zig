@@ -212,6 +212,8 @@ test "parseIni" {
 /// (e.g. via `cli_env.OsEnv`) and passing them in.
 ///
 /// Parameters:
+///   - `fs`: filesystem backend satisfying the `fs_utils` contract; used to
+///     read candidate config files (1 MiB cap per file).
 ///   - `allocator`: Used for path construction, file I/O, and result allocation.
 ///   - `hostname`: The INI section name to look up (e.g. `"openqa.opensuse.org"`).
 ///   - `openqa_config_dir`: Value of `$OPENQA_CONFIG`, or `null` if unset.
@@ -223,59 +225,20 @@ test "parseIni" {
 /// Errors:
 ///   - `OutOfMemory` — allocator failure.
 pub fn findCredentials(
+    fs: anytype,
     allocator: std.mem.Allocator,
     hostname: []const u8,
     openqa_config_dir: ?[]const u8,
     home_dir: ?[]const u8,
-) !?Credentials {
-    return findCredentialsWith(allocator, hostname, openqa_config_dir, home_dir, readFileFromFs);
-}
-
-/// Read a file from the real filesystem (default reader for `findCredentialsWith`).
-fn readFileFromFs(allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-    return std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
-}
-
-/// Signature for a function that reads a file's contents given its path.
-/// The returned slice is owned by the caller (must be freed with `allocator`).
-/// Used by `findCredentialsWith` to abstract filesystem access for testing.
-pub const ReadFileFn = *const fn (std.mem.Allocator, []const u8) anyerror![]u8;
-
-/// Like `findCredentials`, but accepts a custom file-reading function.
-///
-/// Production code calls `findCredentials` (which passes `readFileFromFs`).
-/// Fuzz harnesses pass a function that returns INI content from an in-memory
-/// buffer, avoiding filesystem I/O in the AFL++ persistent-mode hot loop.
-///
-/// Parameters:
-///   - `allocator`: Used for path construction, file I/O, and result allocation.
-///   - `hostname`: The INI section name to look up (e.g. `"openqa.opensuse.org"`).
-///   - `openqa_config_dir`: Value of `$OPENQA_CONFIG`, or `null` if unset.
-///   - `home_dir`: Value of `$HOME`/`$USERPROFILE`, or `null` if unset.
-///   - `read_file`: Function to read a file given its path. Called for each
-///     candidate config path in search order; errors are silently skipped
-///     (matching the file-not-found behavior of the default reader).
-///
-/// Returns: A `Credentials` struct with owned key/secret (caller must call
-///   `.deinit()`), or `null` if no config file contains a matching section.
-///
-/// Errors:
-///   - `OutOfMemory` — allocator failure.
-pub fn findCredentialsWith(
-    allocator: std.mem.Allocator,
-    hostname: []const u8,
-    openqa_config_dir: ?[]const u8,
-    home_dir: ?[]const u8,
-    read_file: ReadFileFn,
 ) !?Credentials {
     const env_config = if (openqa_config_dir) |p|
-        try std.fs.path.join(allocator, &.{ p, "client.conf" })
+        try std.Io.Dir.path.join(allocator, &.{ p, "client.conf" })
     else
         null;
     defer if (env_config) |p| allocator.free(p);
 
     const env_home = if (home_dir) |h|
-        try std.fs.path.join(allocator, &.{ h, ".config", "openqa", "client.conf" })
+        try std.Io.Dir.path.join(allocator, &.{ h, ".config", "openqa", "client.conf" })
     else
         null;
     defer if (env_home) |p| allocator.free(p);
@@ -289,7 +252,7 @@ pub fn findCredentialsWith(
 
     for (search_paths) |path_opt| {
         if (path_opt) |path| {
-            const content = read_file(allocator, path) catch continue;
+            const content = fs.readFileAlloc(allocator, path, 1024 * 1024) catch continue;
             defer allocator.free(content);
 
             if (try parseIni(allocator, content, hostname)) |creds| {
@@ -301,32 +264,34 @@ pub fn findCredentialsWith(
     return null;
 }
 
+const fs_utils = @import("fs_utils.zig");
+
+/// Store `content` in `mfs` under the path `findCredentials` itself builds
+/// from `parts` (native separator, so the keys also match on Windows).
+fn putJoined(mfs: *fs_utils.MemoryFs, parts: []const []const u8, content: []const u8) !void {
+    const path = try std.Io.Dir.path.join(std.testing.allocator, parts);
+    defer std.testing.allocator.free(path);
+    try mfs.putFile(path, content);
+}
+
 test "findCredentials: both null, no static files present → null" {
-    // Use a hostname that won't match anything in /etc/openqa/client.conf
-    // or /usr/etc/openqa/client.conf (if those files even exist).
-    const creds = try findCredentials(
-        std.testing.allocator,
-        "no.such.host.for.testing.invalid",
-        null,
-        null,
-    );
+    const allocator = std.testing.allocator;
+    var mfs = fs_utils.MemoryFs.init(allocator);
+    defer mfs.deinit();
+
+    // Empty filesystem: none of the candidate paths exist.
+    const creds = try findCredentials(&mfs, allocator, "no.such.host.for.testing.invalid", null, null);
     try std.testing.expect(creds == null);
 }
 
 test "findCredentials: openqa_config_dir finds credentials" {
     const allocator = std.testing.allocator;
+    var mfs = fs_utils.MemoryFs.init(allocator);
+    defer mfs.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    try putJoined(&mfs, &.{ "/cfg", "client.conf" }, "[cfghost.example.com]\nkey = CFGKEY\nsecret = CFGSECRET\n");
 
-    const f = try tmp.dir.createFile("client.conf", .{});
-    defer f.close();
-    try f.writeAll("[cfghost.example.com]\nkey = CFGKEY\nsecret = CFGSECRET\n");
-
-    var path_buf: [4096]u8 = undefined;
-    const tmp_path = try tmp.dir.realpath(".", &path_buf);
-
-    const creds = try findCredentials(allocator, "cfghost.example.com", tmp_path, null);
+    const creds = try findCredentials(&mfs, allocator, "cfghost.example.com", "/cfg", null);
     defer if (creds) |c| c.deinit();
 
     try std.testing.expect(creds != null);
@@ -336,19 +301,12 @@ test "findCredentials: openqa_config_dir finds credentials" {
 
 test "findCredentials: home_dir finds credentials via .config/openqa/client.conf" {
     const allocator = std.testing.allocator;
+    var mfs = fs_utils.MemoryFs.init(allocator);
+    defer mfs.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    try putJoined(&mfs, &.{ "/home", ".config", "openqa", "client.conf" }, "[homehost.example.com]\nkey = HOMEKEY\nsecret = HOMESECRET\n");
 
-    try tmp.dir.makePath(".config/openqa");
-    const f = try tmp.dir.createFile(".config/openqa/client.conf", .{});
-    defer f.close();
-    try f.writeAll("[homehost.example.com]\nkey = HOMEKEY\nsecret = HOMESECRET\n");
-
-    var path_buf: [4096]u8 = undefined;
-    const tmp_path = try tmp.dir.realpath(".", &path_buf);
-
-    const creds = try findCredentials(allocator, "homehost.example.com", null, tmp_path);
+    const creds = try findCredentials(&mfs, allocator, "homehost.example.com", null, "/home");
     defer if (creds) |c| c.deinit();
 
     try std.testing.expect(creds != null);
@@ -358,25 +316,15 @@ test "findCredentials: home_dir finds credentials via .config/openqa/client.conf
 
 test "findCredentials: openqa_config_dir takes priority over home_dir" {
     const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var mfs = fs_utils.MemoryFs.init(allocator);
+    defer mfs.deinit();
 
     // Both dirs use the same hostname — config_dir is searched first, so its
     // value is returned even though home_dir also has a matching section.
-    const f1 = try tmp.dir.createFile("client.conf", .{});
-    defer f1.close();
-    try f1.writeAll("[priority.example.com]\nkey = CFGKEY\nsecret = CFGSECRET\n");
+    try putJoined(&mfs, &.{ "/cfg", "client.conf" }, "[priority.example.com]\nkey = CFGKEY\nsecret = CFGSECRET\n");
+    try putJoined(&mfs, &.{ "/home", ".config", "openqa", "client.conf" }, "[priority.example.com]\nkey = HOMEKEY\nsecret = HOMESECRET\n");
 
-    try tmp.dir.makePath(".config/openqa");
-    const f2 = try tmp.dir.createFile(".config/openqa/client.conf", .{});
-    defer f2.close();
-    try f2.writeAll("[priority.example.com]\nkey = HOMEKEY\nsecret = HOMESECRET\n");
-
-    var path_buf: [4096]u8 = undefined;
-    const tmp_path = try tmp.dir.realpath(".", &path_buf);
-
-    const creds = try findCredentials(allocator, "priority.example.com", tmp_path, tmp_path);
+    const creds = try findCredentials(&mfs, allocator, "priority.example.com", "/cfg", "/home");
     defer if (creds) |c| c.deinit();
 
     try std.testing.expect(creds != null);
@@ -386,18 +334,12 @@ test "findCredentials: openqa_config_dir takes priority over home_dir" {
 
 test "findCredentials: hostname mismatch returns null" {
     const allocator = std.testing.allocator;
+    var mfs = fs_utils.MemoryFs.init(allocator);
+    defer mfs.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    try putJoined(&mfs, &.{ "/cfg", "client.conf" }, "[other.host.example.com]\nkey = KEY\nsecret = SECRET\n");
 
-    const f = try tmp.dir.createFile("client.conf", .{});
-    defer f.close();
-    try f.writeAll("[other.host.example.com]\nkey = KEY\nsecret = SECRET\n");
-
-    var path_buf: [4096]u8 = undefined;
-    const tmp_path = try tmp.dir.realpath(".", &path_buf);
-
-    const creds = try findCredentials(allocator, "different.host.example.com", tmp_path, null);
+    const creds = try findCredentials(&mfs, allocator, "different.host.example.com", "/cfg", null);
     try std.testing.expect(creds == null);
 }
 

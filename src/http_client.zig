@@ -1476,18 +1476,18 @@ fn isRemoteComplete(url: []const u8, size: u64, opts: RawGetOptions, client: any
 /// error no partial destination file is left behind.
 ///
 /// Parameters:
-///   - backend: a file backend providing `stat`, `create`, and `delete`
-///     methods (see `fs_utils.RealFileBackend`). `create` returns a
-///     `FileSink` (see `fs_utils.RealFileSink`) that the state machine
-///     uses for the data path. Production code passes
-///     `fs_utils.RealFileBackend`; unit tests pass a mock.
+///   - fs: a filesystem backend satisfying the `fs_utils` contract
+///     (`stat`, `create`, `delete`, `touch`, `makePath`, `readFileAlloc`).
+///     `create` returns a sink (see `fs_utils.RealSink`) that the
+///     state machine uses for the data path. Production code passes
+///     `fs_utils.RealFs`; unit tests pass a mock or `MemoryFs`.
 pub fn openQADownloadToFile(
+    fs: anytype,
     host: []const u8,
     absolute_path: []const u8, // must start with "/"
     dest_path: []const u8,
     opts: RawGetOptions,
     client: anytype,
-    backend: anytype,
 ) !StreamResult {
     const host_res = try config.resolveHost(opts.allocator, false, false, false, host);
     defer if (host_res.allocated) opts.allocator.free(host_res.url);
@@ -1502,14 +1502,14 @@ pub fn openQADownloadToFile(
     // This avoids re-fetching large already-present assets (multi-GB HDD images)
     // on every re-clone. The check is gated on the file existing with size > 0,
     // so fresh downloads (empty destination) take the normal streaming path below.
-    if (backend.stat(dest_path)) |maybe_size| {
+    if (fs.stat(dest_path)) |maybe_size| {
         if (maybe_size) |size| {
             if (size > 0) {
                 if (isRemoteComplete(url, size, opts, client)) |complete| {
                     if (complete) {
                         // Already complete on disk: skip the body transfer and touch
                         // mtime to delay openQA's asset-cleanup cron.
-                        try backend.touch(dest_path);
+                        try fs.touch(dest_path);
                         if (opts.progress) |prog| {
                             var r = ProgressTerminalRenderer.init(prog.label, prog.out);
                             try r.renderSkip();
@@ -1554,7 +1554,7 @@ pub fn openQADownloadToFile(
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
         const outcome: Outcome = blk: {
-            var sink = backend.create(dest_path) catch |err| break :blk .{ .failed = err };
+            var sink = fs.create(dest_path) catch |err| break :blk .{ .failed = err };
             defer sink.close();
 
             var file_buf: [65536]u8 = undefined;
@@ -1596,9 +1596,8 @@ pub fn openQADownloadToFile(
                         renderer.abort() catch {};
                         break :blk .{ .failed = err };
                     };
-                    // Update file timestamps to current system time to delay openQA's asset-cleanup cron.
-                    const now_ns = @as(u64, @intCast(std.time.nanoTimestamp()));
-                    sink.updateTimes(now_ns, now_ns) catch |err| {
+                    // Touch mtime to now to delay openQA's asset-cleanup cron.
+                    sink.touchNow() catch |err| {
                         renderer.abort() catch {};
                         break :blk .{ .failed = err };
                     };
@@ -1635,9 +1634,8 @@ pub fn openQADownloadToFile(
                 if (res.status == .ok) {
                     // Flush before the deferred close so the file is complete on disk.
                     w.flush() catch |err| break :blk .{ .failed = err };
-                    // Update file timestamps to current system time to delay openQA's asset-cleanup cron.
-                    const now_ns = @as(u64, @intCast(std.time.nanoTimestamp()));
-                    sink.updateTimes(now_ns, now_ns) catch |err| break :blk .{ .failed = err };
+                    // Touch mtime to now to delay openQA's asset-cleanup cron.
+                    sink.touchNow() catch |err| break :blk .{ .failed = err };
                     break :no_progress .{ .done = res };
                 }
 
@@ -1654,15 +1652,15 @@ pub fn openQADownloadToFile(
         switch (outcome) {
             .done => |result| return result,
             .terminal => |result| {
-                backend.delete(dest_path);
+                fs.delete(dest_path);
                 return result;
             },
             .failed => |err| {
-                backend.delete(dest_path);
+                fs.delete(dest_path);
                 return err;
             },
             .retry => |ra| {
-                backend.delete(dest_path);
+                fs.delete(dest_path);
                 try sleepForRetry(attempt, opts.retry_sleep_s, opts.retry_factor, ra);
             },
         }
@@ -2189,7 +2187,7 @@ test "execute: hop-by-hop headers are excluded from response_headers" {
 // (drain, splat, buffered bytes). No hand-written vtable, no @fieldParentPtr.
 const MockFileSink = struct {
     aw: std.Io.Writer.Allocating,
-    updated: bool = false,
+    touched: bool = false,
     write_error: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator) MockFileSink {
@@ -2206,9 +2204,9 @@ const MockFileSink = struct {
         return self.write_error;
     }
 
-    /// Record that timestamps were updated.
-    pub fn updateTimes(self: *MockFileSink, _: u64, _: u64) !void {
-        self.updated = true;
+    /// Record that the mtime was touched to now.
+    pub fn touchNow(self: *MockFileSink) !void {
+        self.touched = true;
     }
 
     /// No-op close (the state machine calls this after each attempt).
@@ -2245,7 +2243,7 @@ const MockFileBackend = struct {
     // a previous attempt and wipe a pre-set `write_error`.
     pub fn create(self: *MockFileBackend, _: []const u8) !*MockFileSink {
         self.sink.aw.clearRetainingCapacity();
-        self.sink.updated = false;
+        self.sink.touched = false;
         return &self.sink;
     }
 
@@ -2265,20 +2263,20 @@ test "openQADownloadToFile: successful download and mtime touch" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
         .allow_lengthless = true,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
 
     // Verify the sink received data (TestMockClient's MockReader returns "{}")
     try testing.expect(backend.sink.written().len > 0);
     // Verify timestamps were updated
-    try testing.expect(backend.sink.updated);
+    try testing.expect(backend.sink.touched);
 }
 
 // Shared reusable pieces for the skip-probe mocks below: a response whose
@@ -2557,13 +2555,13 @@ test "openQADownloadToFile: redirect errors are not retried" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    try testing.expectError(error.TooManyHttpRedirects, openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    try testing.expectError(error.TooManyHttpRedirects, openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2,
         .retry_sleep_s = 0,
-    }, &mock, &backend));
+    }, &mock));
     // One chain only (not one per retry), and no partial file left behind.
     try testing.expectEqual(@as(usize, max_redirects + 1), mock.call_count);
     try testing.expect(backend.deleted);
@@ -2590,12 +2588,12 @@ test "openQADownloadToFile: skips re-download when source replies 416 directly" 
     backend.stat_size = 16;
 
     var mock: CompleteMock = .{};
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // Skip path: no data written to the sink.
@@ -2620,12 +2618,12 @@ test "openQADownloadToFile: skip probe follows the 302 redirect via a ranged GET
         .{ .status = .found, .location = "/assets/hdd/x.qcow2" },
         .{ .status = .range_not_satisfiable },
     } };
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/hdd/x.qcow2", "dest.qcow2", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/hdd/x.qcow2", "dest.qcow2", .{
         .allocator = allocator,
         .credentials = redirect_test_creds,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // The probe is a GET that followed the redirect, signed for the target.
@@ -2652,13 +2650,13 @@ test "openQADownloadToFile: re-downloads when source does not report complete" {
     defer backend.sink.deinit();
     backend.stat_size = 18;
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
         .allow_lengthless = true,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // The sink should contain "{}" (the mock's body), not the stale content.
@@ -2806,14 +2804,14 @@ test "openQADownloadToFile: retries on error.HttpTransferTruncated and deletes p
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2, // 2 retries = 3 total attempts
         .retry_sleep_s = 0.001, // extremely fast
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // Should exhaust retries and propagate the error.
     try testing.expectError(error.HttpTransferTruncated, result);
@@ -2889,14 +2887,14 @@ test "openQADownloadToFile: NoSpaceLeft is terminal (no retry)" {
     // Pre-set the sink's write error to simulate a full disk.
     backend.sink.write_error = error.NoSpaceLeft;
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2, // 2 retries = 3 total attempts (if buggy)
         .retry_sleep_s = 0.001,
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // NoSpaceLeft is terminal: exactly 1 attempt, no retry.
     try testing.expectEqual(@as(u32, 1), mock.attempts);
@@ -2973,12 +2971,12 @@ test "openQADownloadToFile: body larger than 64 KiB exercises the drain path" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/123/big.bin", "dest.bin", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/123/big.bin", "dest.bin", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // All 128 KiB must be in the sink (no truncation, no reordering).
@@ -3051,14 +3049,14 @@ test "openQADownloadToFile: writeError NoSpaceLeft is terminal and deletes the f
     // Pre-set the sink's write error to simulate a full disk.
     backend.sink.write_error = error.NoSpaceLeft;
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2,
         .retry_sleep_s = 0.001,
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // writeError() takes precedence: the result is NoSpaceLeft, not WriteFailed.
     try testing.expectError(error.NoSpaceLeft, result);

@@ -22,7 +22,14 @@ harnesses without modification.
 - No `std.process` dependencies (no env vars, no `exit`, no argv).
 - No stdout/stderr output except via the `quiet` flag on diagnostics.
 - No CLI-specific concepts (help text, exit codes, argument parsing).
-- All I/O is injected via `client: anytype` (dependency injection for testability).
+- All HTTP I/O is injected via `client: anytype` (dependency injection for testability).
+- No direct filesystem access. This binds `src/root.zig` and every module it
+  exposes or imports. All filesystem work goes through an `fs: anytype`
+  parameter; the contract and both implementations (`RealFs`, `MemoryFs`)
+  live in `src/fs_utils.zig`, which is the only library module that touches
+  the filesystem. Two existing exceptions: the workflow orchestrators print
+  through `std.Io.File.stdout()`, and `std.Io.Dir.path.*` is allowed because
+  it is pure string work.
 - All allocations are explicit (pass `std.mem.Allocator`, no globals).
 
 **Services exposed:**
@@ -70,6 +77,12 @@ Each executable owns:
 **Rules:**
 
 - Executables import `zoqa` (library), `arg_match`, and `cli_env`.
+- The executable layer and the shared CLI modules may use `std.Io` / `std.fs`
+  directly for their own concerns: reading `--data-file` / `--param-file`
+  payloads, resolving `client.conf`, creating output directories, printing,
+  and the process lifecycle. They use `fs_utils` only at the composition root:
+  construct `RealFs` once in `main` and pass it to library entry points. They
+  are not required to route their own filesystem work through it.
 - Business logic is implemented in the library; executables are thin orchestration shells.
 - Each executable may define its own named helper functions for multi-phase
   workflows (e.g., `walkDependencyGraph` drives the library's `DependencyWalker`
@@ -83,9 +96,16 @@ Each executable owns:
 1. **Library purity.** A GUI or web frontend can call `zoqa.openQAReq(...)` and
    `zoqa.runSchedule(...)` without pulling in any CLI machinery.
 
-2. **Dependency injection.** HTTP I/O is injected via `client: anytype`. This
-   enables deterministic unit tests and full-loop fuzz testing without network
-   access.
+2. **Dependency injection.** In the library, HTTP I/O is injected via
+   `client: anytype` and filesystem access via the `fs` parameter (`RealFs`
+   in production, `MemoryFs` in tests and fuzz). This enables deterministic
+   unit tests and full-loop fuzz testing of library code without network
+   access or disk writes. The `client` and `fs` parameters are the library's
+   two seams: places where a caller swaps the real implementation for a test
+   or fuzz one without editing the library code. Dependency injection is how
+   the implementation reaches the seam. The filesystem rule is scoped to the
+   library layer; the executable layer may access the filesystem directly
+   (see Layers).
 
 3. **Explicit allocation.** Every function that allocates takes an
    `std.mem.Allocator`. No global allocators, no hidden heap usage.
@@ -190,7 +210,7 @@ What the operator sees: two executables, four subcommands on `zoqa`, plus
 
 Source: [`zoqa_user_interaction.d2`](diagrams/zoqa_user_interaction.d2) · d2
 
-### 4. Dependency injection seam (`client: anytype`)
+### 4. HTTP client seam (`client: anytype`)
 
 The same workflow function body is driven by three distinct concrete clients:
 the real `std.http.Client`, a sequenced `MockClient` in tests, and an AFL
