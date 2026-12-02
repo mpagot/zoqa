@@ -132,12 +132,25 @@ pub fn build(b: *std.Build) anyerror!void {
     });
     const run_cli_env_tests = b.addRunArtifact(cli_env_tests);
 
+    const test_runs = [_]*std.Build.Step.Run{
+        run_lib_tests,
+        run_exe_tests,
+        run_clone_exe_tests,
+        run_arg_match_tests,
+        run_cli_env_tests,
+    };
+
+    // Zig >= 0.17 caches test run results: an unchanged tree prints
+    // "run test cached" with no count. tools/check_test_count.sh needs a
+    // real count per step, so this option re-runs the test binaries while
+    // their compile steps stay cached.
+    const test_force_run = b.option(bool, "test_force_run", "always re-run unit test binaries (compile steps stay cached)") orelse false;
+
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&run_lib_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_clone_exe_tests.step);
-    test_step.dependOn(&run_arg_match_tests.step);
-    test_step.dependOn(&run_cli_env_tests.step);
+    for (test_runs) |run| {
+        run.has_side_effects = test_force_run;
+        test_step.dependOn(&run.step);
+    }
 
     // Documentation generation step (on-demand: `zig build docs`)
     const docs_mod = b.createModule(.{

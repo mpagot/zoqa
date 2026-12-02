@@ -5,9 +5,11 @@
 # Why this exists: Zig's lazy semantic analysis silently skips test blocks
 # in files that aren't reached from a test root. Tests can sit in the source
 # tree for months without ever running. This script counts test declarations
-# by string-matching the source files, then runs the test suite and parses
-# the runner's "X passed" output. If the two numbers disagree, it fails with
-# a per-file breakdown of where the gap is.
+# by string-matching the source files, then runs the test suite with
+# -Dtest_force_run=true (so cached test runs re-execute and report a count;
+# compile steps stay cached and the build cache is never deleted) and parses
+# the runner's per-step "N passed" / "N pass (N total)" output. If the two
+# numbers disagree, it fails with a per-file breakdown of where the gap is.
 #
 # Background:
 #   - ideas/UNIT_TESTS_DOES_NOT_RUN.md
@@ -21,7 +23,8 @@
 # Exit codes:
 #   0  — counts match
 #   1  — counts disagree (lists the files that lost tests)
-#   2  — `zig build test` itself failed (compile or test failure)
+#   2  — `zig build test` itself failed (compile or test failure), or a
+#        test step reported no count
 #   3  — usage error / src/ not found
 
 set -euo pipefail
@@ -62,26 +65,39 @@ done < <(find src -name '*.zig' -type f -print0)
 # ---------------------------------------------------------------------------
 # Step 2 — run the test suite, parse the runner output.
 #
-# `zig build test --summary all` prints lines like:
-#   +- run test 30 passed 28ms MaxRSS:2M
-#   +- run test 76 passed 19ms MaxRSS:2M
-# We sum the digits before "passed" across all such lines. The trailing
+# `zig build test --summary all` prints one line per addTest step:
+#   Zig <= 0.15:  +- run test 30 passed 28ms MaxRSS:2M
+#   Zig >= 0.17:  +- run test 30 pass (30 total) 18ms MaxRSS:4M
+# Since 0.17 a cached run step prints "run test cached" with no count, which
+# would make the summed total short (or 0). -Dtest_force_run=true (build.zig)
+# marks the test run steps as having side effects, so every test binary runs
+# and reports its count while the compile steps stay cached. The build cache
+# is never deleted.
+# We sum the digits after "run test" across all counted lines. The trailing
 # "X/Y tests passed" summary line is also captured for the human-readable
 # report.
 # ---------------------------------------------------------------------------
 
-echo "Running zig build test --summary all ..."
+echo "Running zig build test --summary all -Dtest_force_run=true ..."
 TEST_LOG="$(mktemp)"
 trap 'rm -f "$TEST_LOG"' EXIT
 
-if ! zig build test --summary all > "$TEST_LOG" 2>&1; then
+if ! zig build test --summary all -Dtest_force_run=true > "$TEST_LOG" 2>&1; then
     echo "error: \`zig build test\` failed:" >&2
     tail -20 "$TEST_LOG" >&2
     exit 2
 fi
 
-# Sum every "run test N passed" line. The runner emits one per addTest step.
-TOTAL_RUN=$(grep -oE 'run test [0-9]+ passed' "$TEST_LOG" \
+# A cached step would silently shorten the total; refuse to compare.
+if grep -qE 'run test cached' "$TEST_LOG"; then
+    echo "error: a test run step was cached despite -Dtest_force_run=true;" >&2
+    echo "       the per-step counts are incomplete:" >&2
+    grep -E 'run test' "$TEST_LOG" >&2
+    exit 2
+fi
+
+# Sum every "run test N pass[ed]" line. The runner emits one per addTest step.
+TOTAL_RUN=$(grep -oE 'run test [0-9]+ pass(ed)?' "$TEST_LOG" \
             | awk '{sum += $3} END {print sum+0}')
 
 SUMMARY_LINE=$(grep -oE '[0-9]+/[0-9]+ tests passed' "$TEST_LOG" | head -1 || true)
