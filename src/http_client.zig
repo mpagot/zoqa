@@ -55,7 +55,7 @@ pub const APIResponse = struct {
     /// as a process exit code. The CLI decides the final exit code; this
     /// function only encodes the HTTP rule that 2xx means success.
     pub fn exitCode(self: APIResponse) u8 {
-        const s = @intFromEnum(self.status);
+        const s = @backingInt(self.status);
         return if (s >= 200 and s < 300) 0 else 1;
     }
 };
@@ -478,7 +478,7 @@ fn execute(req: Request, client: anytype) !APIResponse {
 
         const status = response.head.status;
         if (isFollowableRedirect(status)) {
-            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @intFromEnum(status), response.head.location orelse "-" });
+            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @backingInt(status), response.head.location orelse "-" });
             try redirect.follow(response.head.location);
             // Same rule as std.http.Client (RFC 9110 §15.4).
             if (status == .see_other or (method == .POST and (status == .moved_permanently or status == .found))) {
@@ -755,7 +755,7 @@ fn executeStream(
         // Follow redirects before anything reaches `writer`; the redirect
         // body is discarded by `http_req.deinit()`.
         if (isFollowableRedirect(response.head.status)) {
-            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @intFromEnum(response.head.status), response.head.location orelse "-" });
+            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @backingInt(response.head.status), response.head.location orelse "-" });
             try redirect.follow(response.head.location);
             followed_redirect = true;
             continue;
@@ -1810,9 +1810,9 @@ const TestMockClient = struct {
         }
     };
 
-    captured_url: [1024]u8 = [_]u8{0} ** 1024,
+    captured_url: [1024]u8 = std.mem.zeroInit([1024]u8, .{}),
     captured_url_len: usize = 0,
-    captured_body: [1024]u8 = [_]u8{0} ** 1024,
+    captured_body: [1024]u8 = std.mem.zeroInit([1024]u8, .{}),
     captured_body_len: usize = 0,
     captured_method: std.http.Method = .GET,
     captured_bodiless: bool = false,

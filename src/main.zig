@@ -2476,7 +2476,7 @@ fn printResponse(
     const stdout = &stdout_writer.interface;
 
     // non-2xx status to stderr (suppressed by --quiet)
-    const status_uint = @intFromEnum(resp.status);
+    const status_uint = @backingInt(resp.status);
     if ((status_uint < 200 or status_uint >= 300) and !quiet) {
         std.debug.print("{d} {s}\n", .{ status_uint, resp.status.phrase() orelse "Unknown Error" });
     }
@@ -2484,7 +2484,7 @@ fn printResponse(
     // verbose response headers
     if (verbose) {
         _ = stdout.print("HTTP/1.1 {d} {s}\n", .{
-            @intFromEnum(resp.status),
+            @backingInt(resp.status),
             resp.status.phrase() orelse "Unknown",
         }) catch {}; // broken-pipe safe
         for (resp.response_headers) |h| {
@@ -2555,13 +2555,9 @@ fn printResponse(
 ///   - Any I/O error from reading `--data-file` / stdin or from loading
 ///     `~/.config/openqa/client.conf` via `config.findCredentials`.
 ///   - `error.OutOfMemory` from any internal allocation.
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    const argv = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, argv);
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
 
     var args = parseArgs(gpa, argv) catch |err| {
         if (err == error.InvalidCommand) std.process.exit(255);

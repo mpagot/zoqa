@@ -725,7 +725,7 @@ fn walkDependencyGraph(
 
         if (get_resp.exitCode() != 0) {
             printStderr("Error: failed to get job '{d}': {d}\n", .{
-                item.job_id, @intFromEnum(get_resp.status),
+                item.job_id, @backingInt(get_resp.status),
             });
             std.process.exit(1);
         }
@@ -990,7 +990,7 @@ fn isUrlReachable(client: anytype, url_str: []const u8) bool {
     var redirect_buf: [4096]u8 = undefined;
     const response = req.receiveHead(&redirect_buf) catch return false;
 
-    const status_int = @intFromEnum(response.head.status);
+    const status_int = @backingInt(response.head.status);
     return (status_int >= 200 and status_int < 300);
 }
 
@@ -1311,7 +1311,7 @@ fn downloadAssets(
                 continue;
             }
             printStderr("Error: asset download returned status {d} for '{s}'\n", .{
-                @intFromEnum(stream_result.status), asset.filename,
+                @backingInt(stream_result.status), asset.filename,
             });
             std.process.exit(1);
         }
@@ -1328,13 +1328,9 @@ fn downloadAssets(
 /// Errors: Returns an error union only for fatal I/O failures writing to
 ///   stdout; all other errors are handled internally and result in
 ///   `std.process.exit(1)` (emits only 0 or 1).
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    const argv = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, argv);
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
 
     var args = parseCloneArgs(gpa, argv) catch |err| {
         if (err == error.MissingValue) {
@@ -1525,7 +1521,7 @@ pub fn main() !void {
 
             if (stream_result.status != .ok) {
                 printStderr("Warning: vars.json returned status {d} for job {d}, skipping\n", .{
-                    @intFromEnum(stream_result.status), entry.job_id,
+                    @backingInt(stream_result.status), entry.job_id,
                 });
                 continue;
             }
