@@ -1349,7 +1349,7 @@ pub fn main(init: std.process.Init) !void {
     // Read all openQA-relevant env vars once at startup, then dispatch
     // individual values to library functions as needed.
     var env: cli_env.OsEnv = .{};
-    try cli_env.resolve(gpa, &env);
+    try cli_env.resolve(gpa, init.environ_map, &env);
     defer env.deinit(gpa);
 
     if (args.help) {

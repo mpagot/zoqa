@@ -35,9 +35,10 @@ pub const OsEnv = struct {
 
     /// Free all owned allocations. Safe to call on a default-initialised instance.
     pub fn deinit(self: *OsEnv, allocator: std.mem.Allocator) void {
-        inline for (std.meta.fields(OsEnv)) |f| {
-            if (f.type == ?[]const u8) {
-                if (@field(self, f.name)) |s| allocator.free(s);
+        const info = @typeInfo(OsEnv).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            if (Field == ?[]const u8) {
+                if (@field(self, name)) |s| allocator.free(s);
             }
         }
         self.* = .{};
@@ -76,37 +77,82 @@ test "OsEnv: deinit resets all fields to null" {
     try std.testing.expect(env.home == null);
 }
 
-/// Read all openQA-relevant environment variables from the OS process environment.
+test "resolve: reads set vars from the map, leaves absent ones null" {
+    const allocator = std.testing.allocator;
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("OPENQA_CONFIG", "/custom/openqa");
+    try env_map.put("HOME", "/home/tester");
+    try env_map.put("OPENQA_CLI_RETRY_FACTOR", "2.5");
+    try env_map.put("ZOQA_ALLOW_LENGTHLESS", "true");
+
+    var env: OsEnv = .{};
+    defer env.deinit(allocator);
+    try resolve(allocator, &env_map, &env);
+
+    try std.testing.expectEqualStrings("/custom/openqa", env.openqa_config.?);
+    try std.testing.expectEqualStrings("/home/tester", env.home.?);
+    try std.testing.expectEqualStrings("2.5", env.openqa_cli_retry_factor.?);
+    try std.testing.expect(env.openqa_allow_lengthless);
+    // Absent keys resolve to null, not an error.
+    try std.testing.expect(env.openqa_api_key == null);
+    try std.testing.expect(env.openqa_sharedir == null);
+}
+
+test "resolve: USERPROFILE is the HOME fallback" {
+    const allocator = std.testing.allocator;
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("USERPROFILE", "C:\\Users\\tester");
+
+    var env: OsEnv = .{};
+    defer env.deinit(allocator);
+    try resolve(allocator, &env_map, &env);
+
+    try std.testing.expectEqualStrings("C:\\Users\\tester", env.home.?);
+    try std.testing.expect(env.openqa_config == null);
+}
+
+/// Read all openQA-relevant environment variables from the process environment map.
 ///
 /// Populates `env` with owned string copies for each variable that is set,
 /// and `null` for each that is absent. Any existing values in `env` are
 /// replaced unconditionally.
 ///
+/// The map is passed in rather than read globally so that `main` stays the
+/// single owner of process state and this module remains the only place that
+/// inspects the environment.
+///
 /// Parameters:
 ///   - `allocator`: Used to allocate owned copies of each env var value.
+///   - `env_map`: The process environment map (`init.environ_map`).
 ///   - `env`: Output struct to populate. Call `env.deinit(allocator)` when done.
 ///
 /// Errors:
 ///   - `OutOfMemory` allocator failure.
-///   - Any OS error from `std.process.getEnvVarOwned` other than
-///     `EnvironmentVariableNotFound`.
-pub fn resolve(allocator: std.mem.Allocator, env: *OsEnv) !void {
+pub fn resolve(
+    allocator: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    env: *OsEnv,
+) !void {
     env.* = .{};
     errdefer env.deinit(allocator);
 
-    env.openqa_config = try readEnv(allocator, "OPENQA_CONFIG");
+    env.openqa_config = try readEnv(allocator, env_map, "OPENQA_CONFIG");
     // HOME (POSIX) with USERPROFILE (Windows) as fallback, single merged field.
-    env.home = (try readEnv(allocator, "HOME")) orelse
-        (try readEnv(allocator, "USERPROFILE"));
-    env.openqa_api_key = try readEnv(allocator, "OPENQA_API_KEY");
-    env.openqa_api_secret = try readEnv(allocator, "OPENQA_API_SECRET");
-    env.openqa_cli_retries = try readEnv(allocator, "OPENQA_CLI_RETRIES");
-    env.openqa_cli_connect_timeout = try readEnv(allocator, "OPENQA_CLI_CONNECT_TIMEOUT");
-    env.openqa_cli_retry_sleep_time_s = try readEnv(allocator, "OPENQA_CLI_RETRY_SLEEP_TIME_S");
-    env.openqa_cli_retry_factor = try readEnv(allocator, "OPENQA_CLI_RETRY_FACTOR");
-    env.openqa_sharedir = try readEnv(allocator, "OPENQA_SHAREDIR");
+    env.home = (try readEnv(allocator, env_map, "HOME")) orelse
+        (try readEnv(allocator, env_map, "USERPROFILE"));
+    env.openqa_api_key = try readEnv(allocator, env_map, "OPENQA_API_KEY");
+    env.openqa_api_secret = try readEnv(allocator, env_map, "OPENQA_API_SECRET");
+    env.openqa_cli_retries = try readEnv(allocator, env_map, "OPENQA_CLI_RETRIES");
+    env.openqa_cli_connect_timeout = try readEnv(allocator, env_map, "OPENQA_CLI_CONNECT_TIMEOUT");
+    env.openqa_cli_retry_sleep_time_s = try readEnv(allocator, env_map, "OPENQA_CLI_RETRY_SLEEP_TIME_S");
+    env.openqa_cli_retry_factor = try readEnv(allocator, env_map, "OPENQA_CLI_RETRY_FACTOR");
+    env.openqa_sharedir = try readEnv(allocator, env_map, "OPENQA_SHAREDIR");
 
-    const allow_lengthless_str = try readEnv(allocator, "ZOQA_ALLOW_LENGTHLESS");
+    const allow_lengthless_str = try readEnv(allocator, env_map, "ZOQA_ALLOW_LENGTHLESS");
     defer if (allow_lengthless_str) |s| allocator.free(s);
     env.openqa_allow_lengthless = false;
     if (allow_lengthless_str) |str| {
@@ -119,12 +165,15 @@ pub fn resolve(allocator: std.mem.Allocator, env: *OsEnv) !void {
 /// Read a single environment variable by name.
 ///
 /// Returns an owned copy of the value, or `null` if the variable is not set.
-/// Propagates any OS error other than `EnvironmentVariableNotFound`.
-fn readEnv(allocator: std.mem.Allocator, name: []const u8) !?[]const u8 {
-    return std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
+/// The value is duplicated so that `OsEnv` owns its strings and does not depend
+/// on the lifetime of the environment map's internal storage.
+fn readEnv(
+    allocator: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    name: []const u8,
+) !?[]const u8 {
+    const value = env_map.get(name) orelse return null;
+    return try allocator.dupe(u8, value);
 }
 
 /// Retry and timeout knobs resolved from environment variables.
