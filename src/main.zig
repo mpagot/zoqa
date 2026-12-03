@@ -2606,6 +2606,9 @@ fn printResponse(
 /// Only a small set of errors propagate to the OS as a non-zero exit from the
 /// error-union return:
 ///
+/// Parameters:
+///   - init: process initialization state (argv, arena allocator, Io).
+///
 /// Errors:
 ///   - `error.PathContainsNullByte` : `--data-file` path contains `\x00`.
 ///   - `error.InvalidConnectTimeout` : `OPENQA_CLI_CONNECT_TIMEOUT` env var

@@ -349,7 +349,7 @@ test "findCredentials: hostname mismatch returns null" {
 /// Each field (key, secret) is resolved independently — it is valid to
 /// have the key come from one source and the secret from another.
 ///
-/// Arguments:
+/// Parameters:
 ///   - `allocator`: Used to allocate owned copies of the merged key/secret.
 ///   - `cli`: Key/secret from CLI flags (`--apikey`, `--apisecret`), or `null` per field.
 ///   - `env`: Key/secret from environment variables, or `null` per field.

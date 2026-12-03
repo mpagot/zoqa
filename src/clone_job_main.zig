@@ -1327,6 +1327,9 @@ fn downloadAssets(
 /// Clone-job CLI entry point: parses arguments, walks the dependency graph,
 /// and POSTs the assembled multi-job clone request to the destination instance.
 ///
+/// Parameters:
+///   - init: process initialization state (argv, arena allocator, Io).
+///
 /// Errors: Returns an error union only for fatal I/O failures writing to
 ///   stdout; all other errors are handled internally and result in
 ///   `std.process.exit(1)` (emits only 0 or 1).

@@ -1340,6 +1340,12 @@ pub const DependencyWalker = struct {
 
 /// Find the value of a setting by exact key name, or null if not present.
 /// Settings are stored as a flat ArrayList(SettingPair); lookup is linear.
+///
+/// Parameters:
+///   - settings: the job's setting pairs to search.
+///   - key: exact setting name to look up.
+///
+/// Returns: the setting value slice, or null when the key is absent.
 pub fn findSettingValue(settings: []const SettingPair, key: []const u8) ?[]const u8 {
     for (settings) |pair| {
         if (std.mem.eql(u8, pair.key, key)) return pair.value;
@@ -1373,6 +1379,15 @@ pub const RepoCheckResult = struct {
 ///
 /// This function is I/O-free — it only inspects settings data.
 /// The caller (executable layer) performs the actual HTTP checks.
+///
+/// Parameters:
+///   - allocator: owns the collected URL and warning strings.
+///   - settings: the job's setting pairs to inspect.
+///
+/// Returns: a `RepoCheckResult` with the URLs to check, placeholder
+///   warnings, and the skip flag.
+///
+/// Errors: `error.OutOfMemory` from collecting URLs or warnings.
 pub fn collectRepoUrls(
     allocator: std.mem.Allocator,
     settings: []const SettingPair,

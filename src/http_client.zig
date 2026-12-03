@@ -834,6 +834,12 @@ fn executeStream(
 }
 
 /// Extract and parse `Retry-After` header from response head (if present and integer).
+///
+/// Parameters:
+///   - head: response head exposing `iterateHeaders()` (duck-typed).
+///
+/// Returns: the delay in seconds, or null when the header is absent or not
+///   a whole non-negative integer.
 pub fn retryAfterSeconds(head: anytype) ?u64 {
     var hit = head.iterateHeaders();
     while (hit.next()) |hdr| {
@@ -847,6 +853,11 @@ pub fn retryAfterSeconds(head: anytype) ?u64 {
 /// Returns true when the API or asset-download response status is transient and worth retrying.
 /// Covers request timeout (408), rate limiting (429), and server/gateway
 /// errors (500, 502, 503, 504).
+///
+/// Parameters:
+///   - status: HTTP response status code.
+///
+/// Returns: true when the status is transient and worth retrying.
 pub fn isRetryableStatus(status: std.http.Status) bool {
     return switch (status) {
         .request_timeout, .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => true,
@@ -858,6 +869,11 @@ pub fn isRetryableStatus(status: std.http.Status) bool {
 /// Accepts whole non-negative integers (delay-seconds, RFC 9110 §10.2.3).
 /// Non-integer values (including HTTP-dates) return `null` (caller falls back
 /// to computed backoff).
+///
+/// Parameters:
+///   - value: raw `Retry-After` header value.
+///
+/// Returns: the delay in seconds, or null for empty/non-integer values.
 pub fn parseRetryAfter(value: []const u8) ?u64 {
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -873,6 +889,14 @@ pub const RETRY_AFTER_CAP_S: u64 = 60;
 /// Compute retry delay in nanoseconds.
 /// If `override_s` is provided (e.g. from `Retry-After`), it is capped at `RETRY_AFTER_CAP_S` (60 s).
 /// Otherwise, computes exponential backoff `sleep_s * factor^attempt` in ns, saturating at `maxInt(u64)`.
+///
+/// Parameters:
+///   - attempt: zero-based retry attempt number.
+///   - sleep_s: base delay in seconds (0 disables backoff).
+///   - factor: exponential growth factor per attempt.
+///   - override_s: server-supplied delay in seconds, or null to compute.
+///
+/// Returns: the delay in nanoseconds, capped as described above.
 pub fn retryDelayNs(attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) u64 {
     if (override_s) |ov| {
         const clamped: u64 = @min(ov, RETRY_AFTER_CAP_S);
@@ -893,6 +917,11 @@ fn sleepForRetry(attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) !voi
 }
 
 /// Returns true if the path ends with `.htm` or `.html` (case-insensitive).
+///
+/// Parameters:
+///   - path: file path or URL to inspect.
+///
+/// Returns: true when the path ends with `.htm` or `.html`.
 pub fn hasHtmlExtension(path: []const u8) bool {
     if (path.len >= 5 and std.ascii.eqlIgnoreCase(path[path.len - 5 ..], ".html")) return true;
     if (path.len >= 4 and std.ascii.eqlIgnoreCase(path[path.len - 4 ..], ".htm")) return true;
