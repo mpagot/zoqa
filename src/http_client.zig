@@ -781,6 +781,13 @@ fn executeStream(
         }
 
         const content_length = response.head.content_length;
+        // `response.reader()` below calls `Head.invalidateStrings()`, which sets
+        // every string field of the head (`bytes`, `reason`, `location`,
+        // `content_type`, `content_disposition`) to `undefined`. The enum and
+        // integer fields survive, but anything read from the header text must be
+        // captured while the head is still valid.
+        const status = response.head.status;
+        const retry_after_s: ?u64 = if (isRetryableStatus(status)) retryAfterSeconds(response.head) else null;
         if (content_length_out) |out| out.* = content_length;
 
         if (req.size_limit) |limit| {
@@ -789,7 +796,7 @@ fn executeStream(
             }
         }
 
-        if (response.head.status == .ok or response.head.status == .partial_content) {
+        if (status == .ok or status == .partial_content) {
             if (content_length == null and req.expected_size == null and !req.allow_lengthless) {
                 return error.LengthRequired;
             }
@@ -805,7 +812,7 @@ fn executeStream(
             if (bytes_written < cl) {
                 return error.HttpTransferTruncated;
             }
-        } else if (response.head.status == .ok or response.head.status == .partial_content) {
+        } else if (status == .ok or status == .partial_content) {
             // expected_size validation only applies when the response status indicates
             // a successful asset download. On non-2xx status codes (e.g. 404 Not Found),
             // the response body is an error page rather than the asset payload; comparing
@@ -819,9 +826,9 @@ fn executeStream(
         }
 
         return StreamResult{
-            .status = response.head.status,
+            .status = status,
             .content_length = content_length,
-            .retry_after_s = if (isRetryableStatus(response.head.status)) retryAfterSeconds(response.head) else null,
+            .retry_after_s = retry_after_s,
         };
     }
 }
@@ -3737,6 +3744,75 @@ test "executeStream: reject_html returns error.UnexpectedHtmlResponse on text/ht
     var discarding: std.Io.Writer.Discarding = .init(&.{});
     const result = executeStream(req, &mock, &discarding.writer, null);
     try testing.expectError(error.UnexpectedHtmlResponse, result);
+}
+
+test "executeStream: retry_after_s is captured before Head.invalidateStrings()" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // `std.http.Client.Response.reader()` calls `Head.invalidateStrings()`, which
+    // sets the head's string fields to `undefined`. This mock reproduces the
+    // observable effect: once `reader()` runs, the header text is gone. The
+    // terminal result must still carry the parsed `Retry-After` value.
+    const RetryAfterMockClient = struct {
+        const Self = @This();
+        const head_bytes = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\n\r\n";
+        const invalidated_head_bytes = "HTTP/1.1 503 Service Unavailable\r\n\r\n";
+
+        const MockHead = struct {
+            status: std.http.Status = .service_unavailable,
+            content_length: ?u64 = 0,
+            location: ?[]const u8 = null,
+            bytes: []const u8 = head_bytes,
+
+            pub fn iterateHeaders(self: *const MockHead) std.http.HeaderIterator {
+                return .init(self.bytes);
+            }
+        };
+
+        const MockReader = struct {
+            pub fn streamRemaining(_: *MockReader, _: anytype) anyerror!usize {
+                return 0;
+            }
+        };
+
+        const MockResponse = struct {
+            head: MockHead = .{},
+            mock_reader: MockReader = .{},
+            pub fn deinit(_: *MockResponse) void {}
+            pub fn sendBodiless(_: *MockResponse) !void {}
+            pub fn reader(self: *MockResponse, _: []u8) *MockReader {
+                self.head.bytes = invalidated_head_bytes;
+                return &self.mock_reader;
+            }
+            pub fn receiveHead(self: *MockResponse, _: []u8) !*MockResponse {
+                return self;
+            }
+        };
+
+        response: MockResponse = .{},
+        pub fn request(self: *Self, _: std.http.Method, _: std.Uri, _: anytype) !*MockResponse {
+            return &self.response;
+        }
+    };
+
+    var mock: RetryAfterMockClient = .{};
+    const req = Request{
+        .allocator = allocator,
+        .method = .GET,
+        .url = "http://localhost/tests/1/asset/hdd/disk.qcow2",
+        .headers = &.{},
+        .body = null,
+        .credentials = null,
+        .retries = 0, // retries exhausted: the terminal result carries Retry-After
+        .quiet = true,
+    };
+
+    var discarding: std.Io.Writer.Discarding = .init(&.{});
+    const res = try executeStream(req, &mock, &discarding.writer, null);
+    try testing.expectEqual(std.http.Status.service_unavailable, res.status);
+    try testing.expectEqual(@as(?u64, 0), res.content_length);
+    try testing.expectEqual(@as(?u64, 7), res.retry_after_s);
 }
 
 test "buildHeaders: R1 regression - always exactly one Accept header" {
