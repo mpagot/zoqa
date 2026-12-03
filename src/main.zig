@@ -2521,6 +2521,8 @@ test "buildMonitorRequest: missing positional arguments returns error" {
 ///     print `rel: url` pairs to stderr.
 ///   - `pretty`: When true and Content-Type contains `application/json`, parse
 ///     the body and re-serialize with 2-space indentation.
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
 fn printResponse(
     allocator: std.mem.Allocator,
     resp: zoqa.APIResponse,
@@ -2528,9 +2530,10 @@ fn printResponse(
     quiet: bool,
     links: bool,
     pretty: bool,
+    io: std.Io,
 ) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     // non-2xx status to stderr (suppressed by --quiet)
@@ -2556,7 +2559,7 @@ fn printResponse(
     if (links) {
         if (resp.link) |lh| {
             var stderr_buf: [4096]u8 = undefined;
-            var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+            var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
             var it = zoqa.parseLinkHeader(lh);
             while (it.next()) |link| {
                 _ = stderr_writer.interface.print("{s}: {s}\n", .{ link.rel, link.url }) catch {}; // broken-pipe safe
@@ -2623,15 +2626,15 @@ pub fn main(init: std.process.Init) !void {
     var args = parseArgs(gpa, argv) catch |err| {
         if (err == error.InvalidCommand) std.process.exit(255);
         if (err == error.MissingSubcommand) {
-            printHelp(false);
+            printHelp(false, init.io);
             return;
         }
         if (err == error.UnknownSubcommand) {
-            printHelp(true);
+            printHelp(true, init.io);
             std.process.exit(255);
         }
         std.debug.print("Argument error: {s}\n", .{@errorName(err)});
-        printHelp(true);
+        printHelp(true, init.io);
         std.process.exit(255);
     };
     defer args.deinit(gpa);
@@ -2649,13 +2652,13 @@ pub fn main(init: std.process.Init) !void {
     if (args.help) {
         if (args.subcmd) |sc| {
             switch (sc) {
-                .api => printApiHelp(false),
-                .archive => printArchiveHelp(false),
-                .monitor => printMonitorHelp(false),
-                .schedule => printScheduleHelp(false),
+                .api => printApiHelp(false, init.io),
+                .archive => printArchiveHelp(false, init.io),
+                .monitor => printMonitorHelp(false, init.io),
+                .schedule => printScheduleHelp(false, init.io),
             }
         } else {
-            printHelp(false);
+            printHelp(false, init.io);
         }
         return;
     }
@@ -2674,10 +2677,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.data_file) |df| {
         if (std.mem.indexOfScalar(u8, df, 0) != null) return error.PathContainsNullByte;
-        data_file_buf = if (std.mem.eql(u8, df, "-"))
-            try std.fs.File.stdin().readToEndAlloc(gpa, 10 * 1024 * 1024)
-        else
-            try fs.readFileAlloc(gpa, df, 10 * 1024 * 1024);
+        data_file_buf = try if (std.mem.eql(u8, df, "-")) blk: {
+            var stdin_buf: [8192]u8 = undefined;
+            var stdin_reader = std.Io.File.stdin().readerStreaming(init.io, &stdin_buf);
+            // +1: `.limited(n)` errors when the stream fills exactly n bytes;
+            // the cap must trigger only for input strictly over 10 MiB.
+            break :blk stdin_reader.interface.allocRemaining(gpa, .limited(10 * 1024 * 1024 + 1));
+        } else fs.readFileAlloc(gpa, df, 10 * 1024 * 1024);
     }
 
     // Read-only borrow of the buffer for downstream code. data_file_buf stays the
@@ -2701,7 +2707,7 @@ pub fn main(init: std.process.Init) !void {
         .api => {
             req_cfg = buildRequest(fs, gpa, &args, data_file_content) catch |err| {
                 if (err == error.MissingPath) {
-                    printApiHelp(true);
+                    printApiHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Request build error: {s}\n", .{@errorName(err)});
@@ -2711,7 +2717,7 @@ pub fn main(init: std.process.Init) !void {
         .archive => {
             archive_cfg = buildArchiveRequest(gpa, &args) catch |err| {
                 if (err == error.MissingArchiveArgs) {
-                    printArchiveHelp(true);
+                    printArchiveHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Archive request build error: {s}\n", .{@errorName(err)});
@@ -2721,7 +2727,7 @@ pub fn main(init: std.process.Init) !void {
         .monitor => {
             monitor_cfg = buildMonitorRequest(gpa, &args) catch |err| {
                 if (err == error.MissingMonitorArgs or err == error.InvalidJobId) {
-                    printMonitorHelp(true);
+                    printMonitorHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Monitor request build error: {s}\n", .{@errorName(err)});
@@ -2731,7 +2737,7 @@ pub fn main(init: std.process.Init) !void {
         .schedule => {
             schedule_cfg = buildScheduleRequest(fs, gpa, &args) catch |err| {
                 if (err == error.MissingScheduleArgs) {
-                    printScheduleHelp(true);
+                    printScheduleHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Schedule request build error: {s}\n", .{@errorName(err)});
@@ -2803,7 +2809,7 @@ pub fn main(init: std.process.Init) !void {
             };
             defer resp.deinit();
 
-            printResponse(gpa, resp, args.verbose, args.quiet, args.links, args.pretty);
+            printResponse(gpa, resp, args.verbose, args.quiet, args.links, args.pretty, init.io);
 
             std.process.exit(resp.exitCode());
         },
@@ -2930,9 +2936,11 @@ const help_schedule_options =
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "{s}\n" ++
@@ -2951,9 +2959,11 @@ fn printHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printApiHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printApiHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa api [OPTIONS] PATH [PARAMS]\n\n" ++
@@ -2968,9 +2978,11 @@ fn printApiHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printArchiveHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printArchiveHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa archive [OPTIONS] JOB PATH\n\n" ++
@@ -2985,9 +2997,11 @@ fn printArchiveHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printMonitorHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printMonitorHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa monitor [OPTIONS] JOB_ID [JOB_ID ...]\n\n" ++
@@ -3002,9 +3016,11 @@ fn printMonitorHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printScheduleHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printScheduleHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa schedule [OPTIONS] KEY=VALUE [KEY=VALUE ...]\n\n" ++

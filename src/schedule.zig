@@ -68,7 +68,7 @@ pub fn runSchedule(
     options: ScheduleOptions,
 ) !u8 {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = options.output_writer orelse &stdout_writer.interface;
 
     // POST /api/v1/isos

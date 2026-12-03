@@ -19,6 +19,8 @@ const ProgressWriter = struct {
     bytes_written: u64 = 0,
     last_pct: u64 = 101, // sentinel
     stdout_buf: [256]u8 = undefined,
+    /// Io instance used to reach stdout.
+    io: std.Io,
     writer: std.Io.Writer,
 
     /// Create a new progress writer that displays download percentage on stdout.
@@ -28,13 +30,15 @@ const ProgressWriter = struct {
     /// - `name`: Display name for the asset being downloaded.
     /// - `cl`: Pointer to the optional content-length (updated by the HTTP layer).
     /// - `buffer`: Scratch buffer for the writer interface.
+    /// - `io`: Io instance used to reach stdout.
     ///
     /// Returns: A configured `ProgressWriter` ready to receive streamed data.
-    pub fn init(out: *std.Io.Writer, name: []const u8, cl: *?u64, buffer: []u8) ProgressWriter {
+    pub fn init(out: *std.Io.Writer, name: []const u8, cl: *?u64, buffer: []u8, io: std.Io) ProgressWriter {
         return .{
             .out = out,
             .display_name = name,
             .content_length = cl,
+            .io = io,
             .writer = .{
                 .buffer = buffer,
                 .vtable = &.{ .drain = drain },
@@ -97,7 +101,7 @@ const ProgressWriter = struct {
                 const pct = (self.bytes_written * 100) / total;
                 if (pct != self.last_pct) {
                     self.last_pct = pct;
-                    var stdout_writer = std.fs.File.stdout().writer(&self.stdout_buf);
+                    var stdout_writer = std.Io.File.stdout().writerStreaming(self.io, &self.stdout_buf);
                     stdout_writer.interface.print(
                         "\rDownloading {s}: {d}%",
                         .{ self.display_name, pct },
@@ -143,7 +147,7 @@ fn downloadFile(
     const file_writer = sink.writer(&file_buf);
 
     var pw_buf: [65536]u8 = undefined;
-    var pw = ProgressWriter.init(file_writer, display_name, &cl, &pw_buf);
+    var pw = ProgressWriter.init(file_writer, display_name, &cl, &pw_buf, io);
     var writer = &pw.writer;
 
     const result = http_client.openQARawGet(host, url_path, .{
@@ -153,7 +157,7 @@ fn downloadFile(
         .quiet = options.quiet,
     }, client, writer, &cl) catch |err| {
         var stdout_buf: [256]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
         if (err == error.FileTooLarge) {
             stdout_writer.interface.print("\nAsset {s} exceeds maximum size limit of {d} bytes.\n", .{ display_name, options.asset_size_limit }) catch {};
             stdout_writer.interface.flush() catch {};
@@ -168,7 +172,7 @@ fn downloadFile(
     try file_writer.flush();
 
     var stdout_buf: [256]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
 
     const code = @backingInt(result.status);
     if (code == 404) {
@@ -339,7 +343,7 @@ pub fn runArchive(
     options: ArchiveOptions,
 ) !void {
     var stdout_buf: [1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     const detail_path = try std.fmt.allocPrint(allocator, "jobs/{d}/details", .{job_id});

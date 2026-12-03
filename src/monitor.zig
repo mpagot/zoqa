@@ -211,7 +211,7 @@ pub fn runMonitor(
     @memset(completed, false);
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     var final_statuses: std.ArrayList(JobStatus) = .empty;
