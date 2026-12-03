@@ -184,7 +184,12 @@ else
 
 	# Save the resolved path for the zig build arg, then unset AFL_DIR so
 	# afl-cc (clang) does not flag it as a mistyped AFL environment variable.
+	# -Dfuzz_afl_dir must stay relative to the build root: Zig >= 0.17's
+	# b.path() panics on absolute paths.
 	FUZZ_AFL_DIR="$AFL_DIR"
+	case "$AFL_DIR" in
+		"$ROOT"/*) FUZZ_AFL_DIR="${AFL_DIR#"$ROOT"/}" ;;
+	esac
 	unset AFL_DIR
 
 	BUILD_ARGS=(-Dfuzz "-Dfuzz_afl_dir=$FUZZ_AFL_DIR")

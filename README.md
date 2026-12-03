@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-blue.svg" alt="License: GPL-2.0" /></a>
-  <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/zig-0.15.2-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.15.2" /></a>
+  <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1" /></a>
   <a href="https://github.com/mpagot/zoqa/actions/workflows/ci.yml"><img src="https://github.com/mpagot/zoqa/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/mpagot/zoqa/actions/workflows/release.yml"><img src="https://github.com/mpagot/zoqa/actions/workflows/release.yml/badge.svg" alt="Release workflow" /></a>
   <a href="https://github.com/mpagot/zoqa/releases"><img src="https://img.shields.io/github/v/release/mpagot/zoqa?include_prereleases&label=latest" alt="Latest release" /></a>
@@ -114,7 +114,7 @@ Terms used throughout these docs (**clone**, **asset**, **dependency graph**,
 
 ## Building from source
 
-You need [Zig 0.15.2](https://ziglang.org/download/):
+You need [Zig 0.17.1](https://ziglang.org/download/):
 
 ```sh
 git clone https://github.com/mpagot/zoqa.git

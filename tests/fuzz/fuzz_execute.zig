@@ -106,7 +106,17 @@ const ProgrammableMockClient = mock_client.ProgrammableMockClient;
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
-pub export fn zig_fuzz_init() void {}
+/// Real Io for wall-clock access (HMAC timestamp) and retry backoff sleep.
+/// Created once in zig_fuzz_init; never deinit'd (process-lifetime state).
+var fuzz_threaded: std.Io.Threaded = undefined;
+
+pub export fn zig_fuzz_init() void {
+    fuzz_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
+
+fn fuzzIo() std.Io {
+    return fuzz_threaded.io();
+}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode
@@ -194,7 +204,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         const raw: u16 = (@as(u16, section3[1]) << 8) | @as(u16, section3[2]);
         if (raw >= 100 and raw <= 599) status_code = raw;
     }
-    const http_status: std.http.Status = @enumFromInt(status_code);
+    const http_status: std.http.Status = @fromBackingInt(@intCast(status_code));
 
     // Body: gzip path uses section 4 bytes; plain path uses bytes after ctrl+status.
     const plain_body: []const u8 = if (section3.len > 3) section3[3..] else "{}";
@@ -264,6 +274,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         "http://localhost",
         raw_path_query,
         .{
+            .io = fuzzIo(),
             .allocator = allocator,
             .method = method,
             .params = params,
@@ -305,6 +316,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
             "http://localhost",
             raw_path_query,
             .{
+                .io = fuzzIo(),
                 .allocator = allocator,
                 .credentials = creds,
                 .size_limit = size_limit,

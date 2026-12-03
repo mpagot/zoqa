@@ -1489,6 +1489,8 @@ const ArchiveConfig = struct {
 /// subcommands.
 ///
 /// Parameters:
+///   - `fs`: Filesystem backend (see `fs_utils`) used to read `--param-file`
+///     targets.
 ///   - `allocator`: Used for file reads (`--param-file`). Temp allocations
 ///     are freed before return.
 ///   - `arena_alloc`: Arena allocator owning the returned string buffer.
@@ -1500,8 +1502,9 @@ const ArchiveConfig = struct {
 ///
 /// Errors:
 ///   - `error.PathContainsNullByte` : a file path contains `\x00`.
-///   - Any error from `std.fs.cwd().readFileAlloc` or allocator OOM.
+///   - Any error from `fs.readFileAlloc` or allocator OOM.
 fn buildFormParams(
+    fs: anytype,
     allocator: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
     kv_args: []const []const u8,
@@ -1527,9 +1530,9 @@ fn buildFormParams(
         // Security check: Zig's path functions assert no null bytes.
         if (std.mem.indexOfScalar(u8, file_path, 0) != null) return error.PathContainsNullByte;
 
-        const contents = try std.fs.cwd().readFileAlloc(allocator, file_path, 10 * 1024 * 1024);
+        const contents = try fs.readFileAlloc(allocator, file_path, 10 * 1024 * 1024);
         defer allocator.free(contents);
-        const trimmed = std.mem.trimRight(u8, contents, "\n\r");
+        const trimmed = std.mem.trimEnd(u8, contents, "\n\r");
         if (params.items.len > 0) try params.append(arena_alloc, '&');
         try zoqa.url.formEncodeAppend(arena_alloc, &params, key);
         try params.append(arena_alloc, '=');
@@ -1555,9 +1558,11 @@ fn buildFormParams(
 /// `host` (scheme + authority) and `path` (relative, after `/api/v1/`).
 ///
 /// **Side effects:** Reads `--param-file` targets from the filesystem via
-/// `std.fs.cwd().readFileAlloc`. All other processing is pure.
+/// `fs.readFileAlloc`. All other processing is pure.
 ///
 /// Parameters:
+///   - `fs`: Filesystem backend (see `fs_utils`) used to read `--param-file`
+///     targets.
 ///   - `allocator`: Used for all internal allocations (param encoding buffer,
 ///     form body conversion, host/path buffers, header list). Owned buffers are
 ///     tracked inside the returned `RequestConfig` and freed by its `deinit`.
@@ -1585,9 +1590,10 @@ fn buildFormParams(
 ///   - `error.FormUnsupportedValueType` : `--form` JSON contains nested
 ///     arrays or objects.
 ///   - `error.PathContainsNullByte` : a `--param-file` path contains `\x00`.
-///   - Any error from `std.fs.cwd().readFileAlloc` (param-file I/O),
+///   - Any error from `fs.readFileAlloc` (param-file I/O),
 ///     `std.Uri.parse` (absolute URL), `config.resolveHost`, or allocator OOM.
 pub fn buildRequest(
+    fs: anytype,
     allocator: std.mem.Allocator,
     args: *const Args,
     data_file_content: ?[]const u8,
@@ -1603,7 +1609,7 @@ pub fn buildRequest(
     const kv_args = args.kv_params.items[1..];
 
     // Collect all parameters (shared helper handles KV pairs + --param-file)
-    const params_encoded = try buildFormParams(allocator, arena_alloc, kv_args, args.param_files.items);
+    const params_encoded = try buildFormParams(fs, allocator, arena_alloc, kv_args, args.param_files.items);
 
     // Parse HTTP method (accept upper or lower case)
     const method = std.meta.stringToEnum(std.http.Method, args.method) orelse blk: {
@@ -1758,6 +1764,13 @@ pub fn buildRequest(
     };
 }
 
+/// Empty in-memory filesystem for buildRequest/buildFormParams tests.
+/// Returned by value (safe: map internals are heap pointers); the caller
+/// must `deinit` its copy.
+fn testMfs() zoqa.fs_utils.MemoryFs {
+    return zoqa.fs_utils.MemoryFs.init(std.testing.allocator);
+}
+
 test "buildRequest: GET with KV params appends query string" {
     const allocator = std.testing.allocator;
     const argv: []const []const u8 = &.{
@@ -1766,7 +1779,9 @@ test "buildRequest: GET with KV params appends query string" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(req_cfg.method == .GET);
@@ -1785,7 +1800,9 @@ test "buildRequest: POST with --data and --form" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(req_cfg.method == .POST);
@@ -1812,7 +1829,9 @@ test "buildRequest: lowercase method is upper-cased" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(req_cfg.method == .POST);
@@ -1826,7 +1845,9 @@ test "buildRequest: absolute URL used as-is" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // Absolute URL should be split into host + path
@@ -1842,7 +1863,9 @@ test "buildRequest: absolute URL with port preserves port in host" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // Port must be preserved. Without the fix this returns "http://172.19.203.185"
@@ -1858,7 +1881,9 @@ test "buildRequest: --header with colon splitting" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // X-Custom + User-Agent = 2 headers
@@ -1875,7 +1900,9 @@ test "buildRequest: --json adds Content-Type header" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     var found_json_ct = false;
@@ -1898,7 +1925,9 @@ test "buildRequest: --form without --data returns error" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    try std.testing.expectError(error.FormRequiresData, buildRequest(allocator, &parsed, null));
+    var mfs = testMfs();
+    defer mfs.deinit();
+    try std.testing.expectError(error.FormRequiresData, buildRequest(&mfs, allocator, &parsed, null));
 }
 
 test "buildRequest: data-file content used as body" {
@@ -1910,7 +1939,9 @@ test "buildRequest: data-file content used as body" {
     defer parsed.deinit(allocator);
 
     const file_data = "file body content";
-    var req_cfg = try buildRequest(allocator, &parsed, file_data);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, file_data);
     defer req_cfg.deinit();
 
     try std.testing.expectEqualStrings("file body content", req_cfg.body.?);
@@ -1924,7 +1955,9 @@ test "buildRequest: --osd flag resolves to openqa.suse.de" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(std.mem.indexOf(u8, req_cfg.host, "openqa.suse.de") != null);
@@ -1939,7 +1972,9 @@ test "buildRequest: DELETE with KV params appends query string" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(req_cfg.method == .DELETE);
@@ -1956,7 +1991,9 @@ test "buildRequest: POST with KV params uses body not query string" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(req_cfg.method == .POST);
@@ -1983,7 +2020,9 @@ test "buildRequest: missing path returns error" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    try std.testing.expectError(error.MissingPath, buildRequest(allocator, &parsed, null));
+    var mfs = testMfs();
+    defer mfs.deinit();
+    try std.testing.expectError(error.MissingPath, buildRequest(&mfs, allocator, &parsed, null));
 }
 
 test "buildRequest: --o3 flag resolves to openqa.opensuse.org" {
@@ -1994,7 +2033,9 @@ test "buildRequest: --o3 flag resolves to openqa.opensuse.org" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(std.mem.indexOf(u8, req_cfg.host, "openqa.opensuse.org") != null);
@@ -2008,7 +2049,9 @@ test "buildRequest: --header without colon is skipped" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // Malformed header without colon should be silently skipped.
@@ -2025,7 +2068,9 @@ test "buildRequest: leading slash stripped from relative api path" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // Should split into host + path with no double slash
@@ -2041,7 +2086,9 @@ test "buildRequest: bare hostname gets https:// prefix via resolveHost" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     try std.testing.expect(std.mem.startsWith(u8, req_cfg.host, "https://myhost.example.com"));
@@ -2056,7 +2103,9 @@ test "buildRequest: data-file content with --form encodes JSON body" {
     defer parsed.deinit(allocator);
 
     const file_data = "{\"key\":\"value\"}";
-    var req_cfg = try buildRequest(allocator, &parsed, file_data);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, file_data);
     defer req_cfg.deinit();
 
     try std.testing.expectEqualStrings("key=value", req_cfg.body.?);
@@ -2070,7 +2119,9 @@ test "buildRequest: path with null byte returns error" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    try std.testing.expectError(error.PathContainsNullByte, buildRequest(allocator, &parsed, null));
+    var mfs = testMfs();
+    defer mfs.deinit();
+    try std.testing.expectError(error.PathContainsNullByte, buildRequest(&mfs, allocator, &parsed, null));
 }
 
 test "buildRequest: --name sets User-Agent header" {
@@ -2081,7 +2132,9 @@ test "buildRequest: --name sets User-Agent header" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     // Find User-Agent header
@@ -2103,7 +2156,9 @@ test "buildRequest: default User-Agent is openQAclient" {
     var parsed = try parseArgs(allocator, argv);
     defer parsed.deinit(allocator);
 
-    var req_cfg = try buildRequest(allocator, &parsed, null);
+    var mfs = testMfs();
+    defer mfs.deinit();
+    var req_cfg = try buildRequest(&mfs, allocator, &parsed, null);
     defer req_cfg.deinit();
 
     var found = false;
@@ -2259,6 +2314,8 @@ const ScheduleConfig = struct {
 /// the target host.
 ///
 /// Parameters:
+///   - `fs`: Filesystem backend (see `fs_utils`) used to read `--param-file`
+///     targets.
 ///   - `allocator`: Used for internal allocations.
 ///   - `args`: Parsed CLI arguments from `parseArgs`.
 ///
@@ -2270,6 +2327,7 @@ const ScheduleConfig = struct {
 ///   - `error.PathContainsNullByte` : a `--param-file` path contains `\x00`.
 ///   - Any error from file I/O, host resolution, or allocator OOM.
 fn buildScheduleRequest(
+    fs: anytype,
     allocator: std.mem.Allocator,
     args: *const Args,
 ) !ScheduleConfig {
@@ -2280,7 +2338,7 @@ fn buildScheduleRequest(
     const arena_alloc = arena.allocator();
 
     // All kv_params are KEY=VALUE pairs (no PATH for schedule).
-    const params_encoded = try buildFormParams(allocator, arena_alloc, args.kv_params.items, args.param_files.items);
+    const params_encoded = try buildFormParams(fs, allocator, arena_alloc, args.kv_params.items, args.param_files.items);
 
     const host_res = try zoqa.config.resolveHost(
         arena_alloc,
@@ -2463,6 +2521,8 @@ test "buildMonitorRequest: missing positional arguments returns error" {
 ///     print `rel: url` pairs to stderr.
 ///   - `pretty`: When true and Content-Type contains `application/json`, parse
 ///     the body and re-serialize with 2-space indentation.
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
 fn printResponse(
     allocator: std.mem.Allocator,
     resp: zoqa.APIResponse,
@@ -2470,13 +2530,14 @@ fn printResponse(
     quiet: bool,
     links: bool,
     pretty: bool,
+    io: std.Io,
 ) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     // non-2xx status to stderr (suppressed by --quiet)
-    const status_uint = @intFromEnum(resp.status);
+    const status_uint = @backingInt(resp.status);
     if ((status_uint < 200 or status_uint >= 300) and !quiet) {
         std.debug.print("{d} {s}\n", .{ status_uint, resp.status.phrase() orelse "Unknown Error" });
     }
@@ -2484,7 +2545,7 @@ fn printResponse(
     // verbose response headers
     if (verbose) {
         _ = stdout.print("HTTP/1.1 {d} {s}\n", .{
-            @intFromEnum(resp.status),
+            @backingInt(resp.status),
             resp.status.phrase() orelse "Unknown",
         }) catch {}; // broken-pipe safe
         for (resp.response_headers) |h| {
@@ -2498,7 +2559,7 @@ fn printResponse(
     if (links) {
         if (resp.link) |lh| {
             var stderr_buf: [4096]u8 = undefined;
-            var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+            var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
             var it = zoqa.parseLinkHeader(lh);
             while (it.next()) |link| {
                 _ = stderr_writer.interface.print("{s}: {s}\n", .{ link.rel, link.url }) catch {}; // broken-pipe safe
@@ -2548,6 +2609,9 @@ fn printResponse(
 /// Only a small set of errors propagate to the OS as a non-zero exit from the
 /// error-union return:
 ///
+/// Parameters:
+///   - init: process initialization state (argv, arena allocator, Io).
+///
 /// Errors:
 ///   - `error.PathContainsNullByte` : `--data-file` path contains `\x00`.
 ///   - `error.InvalidConnectTimeout` : `OPENQA_CLI_CONNECT_TIMEOUT` env var
@@ -2555,26 +2619,22 @@ fn printResponse(
 ///   - Any I/O error from reading `--data-file` / stdin or from loading
 ///     `~/.config/openqa/client.conf` via `config.findCredentials`.
 ///   - `error.OutOfMemory` from any internal allocation.
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    const argv = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, argv);
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
 
     var args = parseArgs(gpa, argv) catch |err| {
         if (err == error.InvalidCommand) std.process.exit(255);
         if (err == error.MissingSubcommand) {
-            printHelp(false);
+            printHelp(false, init.io);
             return;
         }
         if (err == error.UnknownSubcommand) {
-            printHelp(true);
+            printHelp(true, init.io);
             std.process.exit(255);
         }
         std.debug.print("Argument error: {s}\n", .{@errorName(err)});
-        printHelp(true);
+        printHelp(true, init.io);
         std.process.exit(255);
     };
     defer args.deinit(gpa);
@@ -2582,19 +2642,23 @@ pub fn main() !void {
     // OS environment variables : read all openQA-relevant env vars once at startup, then dispatch
     // individual values to library functions as needed.
     var env: cli_env.OsEnv = .{};
-    try cli_env.resolve(gpa, &env);
+    try cli_env.resolve(gpa, init.environ_map, &env);
     defer env.deinit(gpa);
+
+    // Filesystem backend for --data-file / --param-file and the archive
+    // subcommand. Rooted at the current working directory.
+    const fs = zoqa.fs_utils.RealFs.init(init.io);
 
     if (args.help) {
         if (args.subcmd) |sc| {
             switch (sc) {
-                .api => printApiHelp(false),
-                .archive => printArchiveHelp(false),
-                .monitor => printMonitorHelp(false),
-                .schedule => printScheduleHelp(false),
+                .api => printApiHelp(false, init.io),
+                .archive => printArchiveHelp(false, init.io),
+                .monitor => printMonitorHelp(false, init.io),
+                .schedule => printScheduleHelp(false, init.io),
             }
         } else {
-            printHelp(false);
+            printHelp(false, init.io);
         }
         return;
     }
@@ -2613,10 +2677,13 @@ pub fn main() !void {
 
     if (args.data_file) |df| {
         if (std.mem.indexOfScalar(u8, df, 0) != null) return error.PathContainsNullByte;
-        data_file_buf = if (std.mem.eql(u8, df, "-"))
-            try std.fs.File.stdin().readToEndAlloc(gpa, 10 * 1024 * 1024)
-        else
-            try std.fs.cwd().readFileAlloc(gpa, df, 10 * 1024 * 1024);
+        data_file_buf = try if (std.mem.eql(u8, df, "-")) blk: {
+            var stdin_buf: [8192]u8 = undefined;
+            var stdin_reader = std.Io.File.stdin().readerStreaming(init.io, &stdin_buf);
+            // +1: `.limited(n)` errors when the stream fills exactly n bytes;
+            // the cap must trigger only for input strictly over 10 MiB.
+            break :blk stdin_reader.interface.allocRemaining(gpa, .limited(10 * 1024 * 1024 + 1));
+        } else fs.readFileAlloc(gpa, df, 10 * 1024 * 1024);
     }
 
     // Read-only borrow of the buffer for downstream code. data_file_buf stays the
@@ -2638,9 +2705,9 @@ pub fn main() !void {
 
     switch (subcmd) {
         .api => {
-            req_cfg = buildRequest(gpa, &args, data_file_content) catch |err| {
+            req_cfg = buildRequest(fs, gpa, &args, data_file_content) catch |err| {
                 if (err == error.MissingPath) {
-                    printApiHelp(true);
+                    printApiHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Request build error: {s}\n", .{@errorName(err)});
@@ -2650,7 +2717,7 @@ pub fn main() !void {
         .archive => {
             archive_cfg = buildArchiveRequest(gpa, &args) catch |err| {
                 if (err == error.MissingArchiveArgs) {
-                    printArchiveHelp(true);
+                    printArchiveHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Archive request build error: {s}\n", .{@errorName(err)});
@@ -2660,7 +2727,7 @@ pub fn main() !void {
         .monitor => {
             monitor_cfg = buildMonitorRequest(gpa, &args) catch |err| {
                 if (err == error.MissingMonitorArgs or err == error.InvalidJobId) {
-                    printMonitorHelp(true);
+                    printMonitorHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Monitor request build error: {s}\n", .{@errorName(err)});
@@ -2668,9 +2735,9 @@ pub fn main() !void {
             };
         },
         .schedule => {
-            schedule_cfg = buildScheduleRequest(gpa, &args) catch |err| {
+            schedule_cfg = buildScheduleRequest(fs, gpa, &args) catch |err| {
                 if (err == error.MissingScheduleArgs) {
-                    printScheduleHelp(true);
+                    printScheduleHelp(true, init.io);
                     std.process.exit(255);
                 }
                 std.debug.print("Schedule request build error: {s}\n", .{@errorName(err)});
@@ -2690,6 +2757,7 @@ pub fn main() !void {
     };
 
     const creds = try cli_env.resolveCredentials(
+        fs,
         gpa,
         host_for_creds,
         args.apikey,
@@ -2718,11 +2786,12 @@ pub fn main() !void {
     switch (subcmd) {
         .api => {
             // Execute the request via the library's public API entry point.
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
             const cfg = req_cfg.?;
             const resp = zoqa.openQAReq(cfg.host, cfg.path, .{
+                .io = init.io,
                 .allocator = gpa,
                 .method = cfg.method,
                 .headers = cfg.headers,
@@ -2741,7 +2810,7 @@ pub fn main() !void {
             };
             defer resp.deinit();
 
-            printResponse(gpa, resp, args.verbose, args.quiet, args.links, args.pretty);
+            printResponse(gpa, resp, args.verbose, args.quiet, args.links, args.pretty, init.io);
 
             std.process.exit(resp.exitCode());
         },
@@ -2753,10 +2822,10 @@ pub fn main() !void {
             cfg.options.retry_sleep_s = retry_sleep_s;
             cfg.options.retry_factor = retry_factor;
 
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            zoqa.runArchive(gpa, &client, cfg.host, cfg.job_id, cfg.output_path, cfg.options) catch |err| {
+            zoqa.runArchive(fs, init.io, gpa, &client, cfg.host, cfg.job_id, cfg.output_path, cfg.options) catch |err| {
                 std.debug.print("archive: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
@@ -2764,10 +2833,10 @@ pub fn main() !void {
         },
         .monitor => {
             const cfg = &monitor_cfg.?;
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            const exit_code = zoqa.runMonitor(gpa, &client, cfg.host, cfg.job_ids, .{
+            const exit_code = zoqa.runMonitor(init.io, gpa, &client, cfg.host, cfg.job_ids, .{
                 .credentials = creds,
                 .quiet = args.quiet,
                 .retries = retries,
@@ -2784,10 +2853,10 @@ pub fn main() !void {
         },
         .schedule => {
             const cfg = &schedule_cfg.?;
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            const exit_code = zoqa.runSchedule(gpa, &client, cfg.host, cfg.params_encoded, .{
+            const exit_code = zoqa.runSchedule(init.io, gpa, &client, cfg.host, cfg.params_encoded, .{
                 .credentials = creds,
                 .quiet = args.quiet,
                 .retries = retries,
@@ -2868,9 +2937,11 @@ const help_schedule_options =
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "{s}\n" ++
@@ -2889,9 +2960,11 @@ fn printHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printApiHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printApiHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa api [OPTIONS] PATH [PARAMS]\n\n" ++
@@ -2906,9 +2979,11 @@ fn printApiHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printArchiveHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printArchiveHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa archive [OPTIONS] JOB PATH\n\n" ++
@@ -2923,9 +2998,11 @@ fn printArchiveHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printMonitorHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printMonitorHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa monitor [OPTIONS] JOB_ID [JOB_ID ...]\n\n" ++
@@ -2940,9 +3017,11 @@ fn printMonitorHelp(is_error: bool) void {
 ///
 /// Parameters:
 ///   - `is_error`: When true, write to stderr; otherwise stdout.
-fn printScheduleHelp(is_error: bool) void {
+///   - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///     output-writer seam lands).
+fn printScheduleHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
-    var out_writer = if (is_error) std.fs.File.stderr().writer(&buf) else std.fs.File.stdout().writer(&buf);
+    var out_writer = if (is_error) std.Io.File.stderr().writerStreaming(io, &buf) else std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.print(
         "Usage: zoqa schedule [OPTIONS] KEY=VALUE [KEY=VALUE ...]\n\n" ++

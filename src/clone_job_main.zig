@@ -623,27 +623,29 @@ const help_text =
 ///
 /// Parameters:
 /// - `is_error`: When `true`, writes to stderr; when `false`, writes to stdout.
-fn printHelp(is_error: bool) void {
+/// - `io`: Io instance for stdout/stderr access (TEMPORARY until the
+///   output-writer seam lands).
+fn printHelp(is_error: bool, io: std.Io) void {
     var buf: [4096]u8 = undefined;
     var out_writer = if (is_error)
-        std.fs.File.stderr().writer(&buf)
+        std.Io.File.stderr().writerStreaming(io, &buf)
     else
-        std.fs.File.stdout().writer(&buf);
+        std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &out_writer.interface;
     w.writeAll(help_text) catch {};
     w.flush() catch {};
 }
 
-/// Print a formatted message to stderr using a stack-allocated buffer.
+/// Print a formatted message to stderr.
+///
+/// Uses `std.debug.print` (stderr, errors swallowed), which needs no Io
+/// instance and keeps the many call sites signature-stable.
 ///
 /// Parameters:
 /// - `fmt`: Compile-time format string.
 /// - `args_fmt`: Format arguments matching the placeholders in `fmt`.
 fn printStderr(comptime fmt: []const u8, args_fmt: anytype) void {
-    var buf: [2048]u8 = undefined;
-    var w = std.fs.File.stderr().writer(&buf);
-    w.interface.print(fmt, args_fmt) catch {};
-    w.interface.flush() catch {};
+    std.debug.print(fmt, args_fmt);
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +683,9 @@ const WalkResult = struct {
 /// Returns: A `WalkResult` containing the walker state, collected assets, and
 ///   any missing asset filenames reported by the server.
 fn walkDependencyGraph(
+    /// Io instance for wall-clock access in HMAC signing (TEMPORARY until
+    /// the output/clock seam lands).
+    io: std.Io,
     gpa: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
     resolved: anytype,
@@ -709,6 +714,7 @@ fn walkDependencyGraph(
         defer gpa.free(job_path);
 
         const get_resp = zoqa.openQAReq(resolved.from_url, job_path, .{
+            .io = io,
             .allocator = gpa,
             .method = .GET,
             .credentials = from_creds,
@@ -725,7 +731,7 @@ fn walkDependencyGraph(
 
         if (get_resp.exitCode() != 0) {
             printStderr("Error: failed to get job '{d}': {d}\n", .{
-                item.job_id, @intFromEnum(get_resp.status),
+                item.job_id, @backingInt(get_resp.status),
             });
             std.process.exit(1);
         }
@@ -990,7 +996,7 @@ fn isUrlReachable(client: anytype, url_str: []const u8) bool {
     var redirect_buf: [4096]u8 = undefined;
     const response = req.receiveHead(&redirect_buf) catch return false;
 
-    const status_int = @intFromEnum(response.head.status);
+    const status_int = @backingInt(response.head.status);
     return (status_int >= 200 and status_int < 300);
 }
 
@@ -1016,11 +1022,14 @@ const OutputMode = enum {
 /// - `post_body`: The URL-encoded form body to send.
 /// - `final_jobs`: The final job list for output formatting.
 /// - `output_mode`: Selects between default, badge, or JSON output format.
+/// - `io`: Io instance for stdout access (TEMPORARY until the output-writer
+///   seam lands).
 ///
 /// Errors:
 ///   Returns `error` only for fatal I/O failures writing to stdout; all HTTP
 ///   and parsing errors are handled internally via `std.process.exit(1)`.
 fn postAndFormatOutput(
+    io: std.Io,
     gpa: std.mem.Allocator,
     resolved: anytype,
     host_creds: ?zoqa.config.Credentials,
@@ -1035,6 +1044,7 @@ fn postAndFormatOutput(
         .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
     };
     const post_resp = zoqa.openQAReq(resolved.host_url, "jobs", .{
+        .io = io,
         .allocator = gpa,
         .method = .POST,
         .headers = &post_form_headers,
@@ -1087,7 +1097,7 @@ fn postAndFormatOutput(
 
     // Write to stdout
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
     try stdout.writeAll(output);
     try stdout.flush();
@@ -1102,6 +1112,9 @@ fn postAndFormatOutput(
 /// Returns the size in bytes on success, `null` if the asset was not found or
 /// the metadata lacks size info, or an error on a transport or parsing failure.
 fn fetchAssetSize(
+    /// Io instance for wall-clock access in HMAC signing (TEMPORARY until
+    /// the output/clock seam lands).
+    io: std.Io,
     gpa: std.mem.Allocator,
     client: *std.http.Client,
     from_url: []const u8,
@@ -1119,13 +1132,14 @@ fn fetchAssetSize(
     // asset_type is guaranteed to be a plain hardcoded string ("iso", "hdd", or "other").
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(gpa);
-    try std.fmt.format(path_buf.writer(gpa), "/api/v1/assets/{s}/", .{asset_type});
+    try path_buf.print(gpa, "/api/v1/assets/{s}/", .{asset_type});
     try zoqa.url.formEncodeAppend(gpa, &path_buf, filename);
 
     var body_aw = std.Io.Writer.Allocating.init(gpa);
     defer body_aw.deinit();
 
     const stream_result = try zoqa.openQARawGet(from_url, path_buf.items, .{
+        .io = io,
         .allocator = gpa,
         .credentials = from_creds,
         .quiet = !verbose,
@@ -1171,6 +1185,8 @@ fn fetchAssetSize(
 /// remainder via GET /tests/{id}/asset/{type}/{filename}.
 ///
 /// Parameters:
+/// - `fs`: Filesystem backend (see `fs_utils`) for directories and asset files.
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stderr progress.
 /// - `gpa`: General-purpose allocator for path construction and HTTP I/O.
 /// - `client`: HTTP client instance (shared across requests).
 /// - `assets`: Slice of asset entries collected during the dependency walk.
@@ -1188,6 +1204,8 @@ fn fetchAssetSize(
 /// - `show_progress`: When `true`, renders a progress meter on stderr for
 ///   each asset download.
 fn downloadAssets(
+    fs: anytype,
+    io: std.Io,
     gpa: std.mem.Allocator,
     client: *std.http.Client,
     assets: []const zoqa.clone_job.AssetEntry,
@@ -1203,7 +1221,7 @@ fn downloadAssets(
     show_progress: bool,
 ) void {
     var stderr_buf: [256]u8 = undefined;
-    var stderr_w = std.fs.File.stderr().writer(&stderr_buf);
+    var stderr_w = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
 
     for (assets) |asset| {
         // Skip assets generated by cloned jobs
@@ -1258,13 +1276,13 @@ fn downloadAssets(
         defer gpa.free(dest_path);
 
         // Create parent directories
-        std.fs.cwd().makePath(dest_dir) catch |err| {
+        fs.makePath(dest_dir) catch |err| {
             printStderr("Error: failed to create directory '{s}': {s}\n", .{ dest_dir, @errorName(err) });
             std.process.exit(1);
         };
 
         var expected_size: ?u64 = null;
-        if (fetchAssetSize(gpa, client, from_url, from_creds, type_str, asset.filename, retry_cfg, verbose)) |size| {
+        if (fetchAssetSize(io, gpa, client, from_url, from_creds, type_str, asset.filename, retry_cfg, verbose)) |size| {
             expected_size = size;
         } else |err| {
             if (!allow_lengthless and !ignore_missing_assets) {
@@ -1280,7 +1298,8 @@ fn downloadAssets(
         // Required to retry a mid-transfer TCP reset without concatenating
         // partial bodies (e2e CLO-98/99) and it deletes the file on any
         // terminal failure, so no partial/leftover file is left behind.
-        const stream_result = zoqa.openQADownloadToFile(from_url, dl_path, dest_path, .{
+        const stream_result = zoqa.openQADownloadToFile(fs, from_url, dl_path, dest_path, .{
+            .io = io,
             .allocator = gpa,
             .credentials = from_creds,
             .quiet = !verbose,
@@ -1293,7 +1312,7 @@ fn downloadAssets(
                 .label = basename,
                 .out = &stderr_w.interface,
             } else null,
-        }, client, zoqa.fs_utils.RealFileBackend) catch |err| {
+        }, client) catch |err| {
             // Connection error, mid-stream reset, or HTML challenge on asset that survived all retries;
             // the helper has already removed any partial file.
             if (err == error.UnexpectedHtmlResponse) {
@@ -1311,7 +1330,7 @@ fn downloadAssets(
                 continue;
             }
             printStderr("Error: asset download returned status {d} for '{s}'\n", .{
-                @intFromEnum(stream_result.status), asset.filename,
+                @backingInt(stream_result.status), asset.filename,
             });
             std.process.exit(1);
         }
@@ -1325,16 +1344,15 @@ fn downloadAssets(
 /// Clone-job CLI entry point: parses arguments, walks the dependency graph,
 /// and POSTs the assembled multi-job clone request to the destination instance.
 ///
+/// Parameters:
+///   - init: process initialization state (argv, arena allocator, Io).
+///
 /// Errors: Returns an error union only for fatal I/O failures writing to
 ///   stdout; all other errors are handled internally and result in
 ///   `std.process.exit(1)` (emits only 0 or 1).
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    const argv = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, argv);
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
 
     var args = parseCloneArgs(gpa, argv) catch |err| {
         if (err == error.MissingValue) {
@@ -1344,7 +1362,7 @@ pub fn main() !void {
         } else if (err == error.InvalidNumber) {
             printStderr("Error: flag value is not a valid number\n", .{});
         }
-        printHelp(true);
+        printHelp(true, init.io);
         std.process.exit(1);
     };
     defer args.deinit(gpa);
@@ -1353,11 +1371,15 @@ pub fn main() !void {
     // Read all openQA-relevant env vars once at startup, then dispatch
     // individual values to library functions as needed.
     var env: cli_env.OsEnv = .{};
-    try cli_env.resolve(gpa, &env);
+    try cli_env.resolve(gpa, init.environ_map, &env);
     defer env.deinit(gpa);
 
+    // Filesystem backend for asset downloads and credential lookups.
+    // Rooted at the current working directory.
+    const fs = zoqa.fs_utils.RealFs.init(init.io);
+
     if (args.help) {
-        printHelp(false);
+        printHelp(false, init.io);
         return;
     }
 
@@ -1402,6 +1424,7 @@ pub fn main() !void {
     // Credentials
     // Resolve credentials for source (from_url) and destination (host_url).
     const from_creds = cli_env.resolveCredentials(
+        fs,
         gpa,
         resolved.from_url,
         args.apikey,
@@ -1428,6 +1451,7 @@ pub fn main() !void {
             };
         } else break :blk null;
     } else try cli_env.resolveCredentials( // TODO: why two near consecutive calls to cli_env.resolveCredentials? They only use different value for the host_url argument. Why one use try and one use catch?
+        fs,
         gpa,
         resolved.host_url,
         args.apikey,
@@ -1472,7 +1496,7 @@ pub fn main() !void {
     }
 
     // Recursive dependency graph walk
-    var client = std.http.Client{ .allocator = gpa };
+    var client = std.http.Client{ .allocator = gpa, .io = init.io };
     defer client.deinit();
 
     const clone_opts = zoqa.clone_job.CloneOptions{
@@ -1486,6 +1510,7 @@ pub fn main() !void {
 
     // Walk dependency graph, fetch all reachable jobs.
     const walk_result = walkDependencyGraph(
+        init.io,
         gpa,
         arena_alloc,
         &resolved,
@@ -1511,6 +1536,7 @@ pub fn main() !void {
             defer body_aw.deinit();
 
             const stream_result = zoqa.openQARawGet(resolved.from_url, vars_path, .{
+                .io = init.io,
                 .allocator = gpa,
                 .credentials = from_creds,
                 .quiet = !args.verbose,
@@ -1525,7 +1551,7 @@ pub fn main() !void {
 
             if (stream_result.status != .ok) {
                 printStderr("Warning: vars.json returned status {d} for job {d}, skipping\n", .{
-                    @intFromEnum(stream_result.status), entry.job_id,
+                    @backingInt(stream_result.status), entry.job_id,
                 });
                 continue;
             }
@@ -1613,6 +1639,8 @@ pub fn main() !void {
         defer if (sharedir_factory) |s| gpa.free(s);
         const asset_dir = args.dir orelse sharedir_factory orelse "/var/lib/openqa/share/factory";
         downloadAssets(
+            fs,
+            init.io,
             gpa,
             &client,
             walk_result.assets.items,
@@ -1638,7 +1666,7 @@ pub fn main() !void {
         defer gpa.free(cmd);
 
         var stdout_buf: [8192]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buf);
         const stdout = &stdout_writer.interface;
         try stdout.writeAll(cmd);
         try stdout.flush();
@@ -1652,6 +1680,7 @@ pub fn main() !void {
     if (repeat_count <= 1) {
         // Single clone (default): no suffix mutation needed.
         try postAndFormatOutput(
+            init.io,
             gpa,
             &resolved,
             host_creds,
@@ -1681,6 +1710,7 @@ pub fn main() !void {
             defer gpa.free(iter_post_body);
 
             try postAndFormatOutput(
+                init.io,
                 gpa,
                 &resolved,
                 host_creds,
