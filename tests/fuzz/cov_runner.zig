@@ -14,8 +14,9 @@ const std = @import("std");
 /// setup). A panic inside `run_seed` ends the run so harnesses
 ///  must stay stateless between seeds.
 pub fn run(
+    io: std.Io,
     allocator: std.mem.Allocator,
-    args: [][:0]u8,
+    args: []const [:0]const u8,
     init: ?*const fn () void,
     run_seed: *const fn (seed: []u8) void,
 ) !void {
@@ -24,41 +25,43 @@ pub fn run(
         return;
     }
 
-    // argsAlloc returns [:0]u8, so the slice length already excludes the
+    // toSlice returns [:0]u8, so the slice length already excludes the
     // NUL terminator.
     const path: []const u8 = args[1];
 
-    const stat = std.fs.cwd().statFile(path) catch |err| {
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(io, path, .{}) catch |err| {
         std.debug.print("error: cannot stat '{s}': {s}\n", .{ path, @errorName(err) });
         return error.InvalidInput;
     };
 
     if (stat.kind == .directory) {
-        try runDirectory(allocator, path, init, run_seed);
+        try runDirectory(io, allocator, path, init, run_seed);
     } else {
         if (init) |i| i();
-        const seed = try readFile(allocator, path);
+        const seed = try readFile(io, allocator, path);
         defer allocator.free(seed);
         run_seed(seed);
     }
 }
 
 fn runDirectory(
+    io: std.Io,
     allocator: std.mem.Allocator,
     dir_path: []const u8,
     init: ?*const fn () void,
     run_seed: *const fn (seed: []u8) void,
 ) !void {
-    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch unreachable; // statFile said it is a directory
-    defer dir.close();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch unreachable; // statFile said it is a directory
+    defer dir.close(io);
 
-    var names: std.ArrayList([]const u8) = .{};
+    var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
 
     // entry.name points into the iterator's internal buffer, which the next
     // next() call overwrites: dupe every name we keep.
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
         const owned = try allocator.dupe(u8, entry.name);
@@ -77,8 +80,8 @@ fn runDirectory(
 
     var first = true;
     for (names.items) |name| {
-        const full = std.fs.path.join(allocator, &.{ dir_path, name }) catch unreachable;
-        const seed = readFile(allocator, full) catch {
+        const full = std.Io.Dir.path.join(allocator, &.{ dir_path, name }) catch unreachable;
+        const seed = readFile(io, allocator, full) catch {
             std.debug.print("warning: skipping unreadable seed '{s}'\n", .{full});
             allocator.free(full);
             continue;
@@ -97,12 +100,6 @@ fn runDirectory(
     for (names.items) |n| allocator.free(n);
 }
 
-fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const file = std.fs.cwd().openFile(path, .{}) catch return error.UnreadableSeed;
-    defer file.close();
-    const size = try file.getEndPos();
-    const buf = try allocator.alloc(u8, size);
-    errdefer allocator.free(buf);
-    _ = try file.readAll(buf);
-    return buf;
+fn readFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
 }
