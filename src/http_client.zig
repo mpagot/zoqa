@@ -214,28 +214,28 @@ fn buildHeaders(
     if (credentials) |creds| {
         // HMAC message: path + ("?" + query if query else "") + timestamp.
         // Body parameters are strictly EXCLUDED.
-        var msg_buf: std.ArrayList(u8) = .empty;
-        defer msg_buf.deinit(allocator);
-
-        const w = msg_buf.writer(allocator);
+        var raw_aw = std.Io.Writer.Allocating.init(allocator);
+        defer raw_aw.deinit();
         // Build the path + query string
-        try w.print("{s}", .{uri.path.percent_encoded});
+        try raw_aw.writer.print("{s}", .{uri.path.percent_encoded});
         if (uri.query) |q| {
-            try w.print("?{s}", .{q.percent_encoded});
+            try raw_aw.writer.print("?{s}", .{q.percent_encoded});
         }
 
-        // Normalize: %20 → +, ~ → %7E
-        const raw_path_query = try msg_buf.toOwnedSlice(allocator);
+        const raw_path_query = raw_aw.toOwnedSlice() catch return error.OutOfMemory;
         defer allocator.free(raw_path_query);
-        msg_buf.clearRetainingCapacity();
-        try normalizePathQuery(raw_path_query, w);
+
+        // Normalize: %20 → +, ~ → %7E
+        var msg_aw = std.Io.Writer.Allocating.init(allocator);
+        defer msg_aw.deinit();
+        try normalizePathQuery(raw_path_query, &msg_aw.writer);
 
         // Generate timestamp and auth headers
         const timestamp_str = try std.fmt.bufPrint(timestamp_buf, "{d}", .{std.time.timestamp()});
         const auth_headers = auth.buildAuthHeaders(
             creds.key,
             creds.secret,
-            msg_buf.items,
+            msg_aw.written(),
             timestamp_str,
             hash_buf,
         );
@@ -277,11 +277,11 @@ fn effectivePort(uri: std.Uri) ?u16 {
 /// Return true when `a` and `b` share scheme, host and port.
 fn sameOrigin(a: std.Uri, b: std.Uri) bool {
     if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
-    var a_buf: [std.Uri.host_name_max]u8 = undefined;
-    var b_buf: [std.Uri.host_name_max]u8 = undefined;
-    const a_host = a.getHost(&a_buf) catch return false;
-    const b_host = b.getHost(&b_buf) catch return false;
-    return std.ascii.eqlIgnoreCase(a_host, b_host) and effectivePort(a) == effectivePort(b);
+    var a_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    var b_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const a_host = std.Io.net.HostName.fromUri(a, &a_buf) catch return false;
+    const b_host = std.Io.net.HostName.fromUri(b, &b_buf) catch return false;
+    return std.ascii.eqlIgnoreCase(a_host.bytes, b_host.bytes) and effectivePort(a) == effectivePort(b);
 }
 
 /// Redirect state for the request loops of `execute()` and `executeStream()`.
@@ -930,18 +930,22 @@ pub fn hasHtmlExtension(path: []const u8) bool {
 
 test "normalizePathQuery: %20 becomes plus, tilde becomes %7E" {
     const testing = std.testing;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    try normalizePathQuery("/api/v1/jobs?name=hello%20world&t=~1", buf.writer(testing.allocator));
-    try testing.expectEqualStrings("/api/v1/jobs?name=hello+world&t=%7E1", buf.items);
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try normalizePathQuery("/api/v1/jobs?name=hello%20world&t=~1", &aw.writer);
+    var out = aw.toArrayList();
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("/api/v1/jobs?name=hello+world&t=%7E1", out.items);
 }
 
 test "normalizePathQuery: no substitutions needed" {
     const testing = std.testing;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    try normalizePathQuery("/api/v1/jobs?limit=10", buf.writer(testing.allocator));
-    try testing.expectEqualStrings("/api/v1/jobs?limit=10", buf.items);
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try normalizePathQuery("/api/v1/jobs?limit=10", &aw.writer);
+    var out = aw.toArrayList();
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("/api/v1/jobs?limit=10", out.items);
 }
 
 test "execute: MockClient returns APIResponse" {
@@ -1837,9 +1841,9 @@ const TestMockClient = struct {
         }
     };
 
-    captured_url: [1024]u8 = std.mem.zeroInit([1024]u8, .{}),
+    captured_url: [1024]u8 = std.mem.zeroes([1024]u8),
     captured_url_len: usize = 0,
-    captured_body: [1024]u8 = std.mem.zeroInit([1024]u8, .{}),
+    captured_body: [1024]u8 = std.mem.zeroes([1024]u8),
     captured_body_len: usize = 0,
     captured_method: std.http.Method = .GET,
     captured_bodiless: bool = false,
@@ -1849,25 +1853,17 @@ const TestMockClient = struct {
     fn request(self: *Self, method: std.http.Method, uri: std.Uri, _: anytype) !*MockResponse {
         self.response = .{ .parent = self };
         self.captured_method = method;
-        var buf: [1024]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&buf);
-        const writer = stream.writer();
-        writer.writeAll(uri.scheme) catch {};
-        writer.writeAll("://") catch {};
-        if (uri.host) |h| {
-            writer.writeAll(h.percent_encoded) catch {};
-        }
-        if (uri.port) |p| {
-            writer.print(":{d}", .{p}) catch {};
-        }
-        writer.writeAll(uri.path.percent_encoded) catch {};
+        var w: std.Io.Writer = .fixed(&self.captured_url);
+        w.writeAll(uri.scheme) catch {};
+        w.writeAll("://") catch {};
+        if (uri.host) |h| w.writeAll(h.percent_encoded) catch {};
+        if (uri.port) |p| w.print(":{d}", .{p}) catch {};
+        w.writeAll(uri.path.percent_encoded) catch {};
         if (uri.query) |q| {
-            writer.writeByte('?') catch {};
-            writer.writeAll(q.percent_encoded) catch {};
+            w.writeByte('?') catch {};
+            w.writeAll(q.percent_encoded) catch {};
         }
-        const len = stream.pos;
-        @memcpy(self.captured_url[0..len], buf[0..len]);
-        self.captured_url_len = len;
+        self.captured_url_len = w.end;
         return &self.response.?;
     }
 

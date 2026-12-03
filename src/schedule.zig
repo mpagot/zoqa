@@ -93,7 +93,7 @@ pub fn runSchedule(
     defer resp.deinit();
 
     // Check HTTP status
-    const status_code = @intFromEnum(resp.status);
+    const status_code = @backingInt(resp.status);
     if (status_code < 200 or status_code >= 300) {
         if (!options.quiet) {
             std.debug.print("schedule: server returned HTTP {d}\n", .{status_code});

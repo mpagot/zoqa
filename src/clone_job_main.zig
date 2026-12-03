@@ -1119,7 +1119,7 @@ fn fetchAssetSize(
     // asset_type is guaranteed to be a plain hardcoded string ("iso", "hdd", or "other").
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(gpa);
-    try std.fmt.format(path_buf.writer(gpa), "/api/v1/assets/{s}/", .{asset_type});
+    try path_buf.print(gpa, "/api/v1/assets/{s}/", .{asset_type});
     try zoqa.url.formEncodeAppend(gpa, &path_buf, filename);
 
     var body_aw = std.Io.Writer.Allocating.init(gpa);

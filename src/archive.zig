@@ -170,7 +170,7 @@ fn downloadFile(
     var stdout_buf: [256]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
 
-    const code = @intFromEnum(result.status);
+    const code = @backingInt(result.status);
     if (code == 404) {
         stdout_writer.interface.print("\nFile not found: {s}\n", .{display_name}) catch {};
         stdout_writer.interface.flush() catch {};
@@ -226,7 +226,7 @@ fn downloadFileNoProgress(
     };
 
     try fw.flush();
-    const code = @intFromEnum(result.status);
+    const code = @backingInt(result.status);
     if (code < 200 or code >= 300) return;
     file_ok = true;
 }
@@ -357,7 +357,7 @@ pub fn runArchive(
     };
     defer resp.deinit();
 
-    const status_code = @intFromEnum(resp.status);
+    const status_code = @backingInt(resp.status);
     if (status_code != 200) {
         try stdout.print("Failed to fetch job details for {d} (HTTP {d})\n", .{ job_id, status_code });
         try stdout.flush();

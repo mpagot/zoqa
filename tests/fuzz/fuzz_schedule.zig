@@ -60,15 +60,10 @@ const ProgrammableMockClient = mock_client.ProgrammableMockClient;
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
-var gpa_impl: std.heap.DebugAllocator(.{}) = .init;
-var arena_impl: std.heap.ArenaAllocator = .{
-    .child_allocator = undefined,
-    .state = .{},
-};
+/// Per-iteration scratch memory (reset between seeds).
+var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 
-pub export fn zig_fuzz_init() void {
-    arena_impl.child_allocator = gpa_impl.allocator();
-}
+pub export fn zig_fuzz_init() void {}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode

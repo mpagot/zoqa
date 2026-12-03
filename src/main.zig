@@ -1532,7 +1532,7 @@ fn buildFormParams(
 
         const contents = try fs.readFileAlloc(allocator, file_path, 10 * 1024 * 1024);
         defer allocator.free(contents);
-        const trimmed = std.mem.trimRight(u8, contents, "\n\r");
+        const trimmed = std.mem.trimEnd(u8, contents, "\n\r");
         if (params.items.len > 0) try params.append(arena_alloc, '&');
         try zoqa.url.formEncodeAppend(arena_alloc, &params, key);
         try params.append(arena_alloc, '=');

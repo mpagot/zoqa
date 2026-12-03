@@ -138,7 +138,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], FILE_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            file_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            file_content = std.mem.trimEnd(u8, raw_content, "\n\r");
             has_file_block = true;
         }
     }
@@ -154,7 +154,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], DATA_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            data_file_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            data_file_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
@@ -169,7 +169,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], LINK_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            link_header_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            link_header_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
@@ -184,7 +184,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], JSON_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            json_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            json_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
@@ -199,7 +199,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     // Pass 2: split on newlines → build raw token list.
     // Skip all marker lines; track --param-file token for path rewriting.
     // ------------------------------------------------------------------
-    var argv: std.ArrayList([]const u8) = .{};
+    var argv: std.ArrayList([]const u8) = .empty;
 
     var prev_was_param_file = false;
     var in_file_block = false;

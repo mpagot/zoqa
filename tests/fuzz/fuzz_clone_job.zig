@@ -285,7 +285,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
                 }
             }
             if (!found) {
-                job_obj = std.json.ObjectMap.init(allocator);
+                job_obj = .empty;
             }
 
             walker.feed(allocator, item, job_obj) catch return;
@@ -667,11 +667,11 @@ fn getIdsMap(
         }
     }
     // Synthetic: "<job_id>": job_id + 1000 for every final job.
-    var map = std.json.ObjectMap.init(allocator);
+    var map: std.json.ObjectMap = .empty;
     for (final_jobs) |job| {
         var key_buf: [32]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{job.job_id}) catch return null;
-        try map.put(key, .{ .integer = @as(i64, @intCast(job.job_id + 1000)) });
+        try map.put(allocator, key, .{ .integer = @as(i64, @intCast(job.job_id + 1000)) });
     }
     return map;
 }

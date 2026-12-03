@@ -194,7 +194,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         const raw: u16 = (@as(u16, section3[1]) << 8) | @as(u16, section3[2]);
         if (raw >= 100 and raw <= 599) status_code = raw;
     }
-    const http_status: std.http.Status = @enumFromInt(status_code);
+    const http_status: std.http.Status = @fromBackingInt(@intCast(status_code));
 
     // Body: gzip path uses section 4 bytes; plain path uses bytes after ctrl+status.
     const plain_body: []const u8 = if (section3.len > 3) section3[3..] else "{}";
