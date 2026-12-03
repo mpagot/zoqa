@@ -116,6 +116,7 @@ const ProgressWriter = struct {
 /// Download a file with progress reporting, streaming it to disk.
 ///
 /// Parameters:
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stdout output.
 /// - `allocator`: Used for HTTP buffers and temporary path construction.
 /// - `client`: HTTP client instance (injected for testability).
 /// - `host`: Base URL of the openQA instance.
@@ -127,6 +128,7 @@ const ProgressWriter = struct {
 /// Errors: Returns on any download failure (non-fatal); propagates file I/O errors.
 fn downloadFile(
     fs: anytype,
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -151,6 +153,7 @@ fn downloadFile(
     var writer = &pw.writer;
 
     const result = http_client.openQARawGet(host, url_path, .{
+        .io = io,
         .allocator = allocator,
         .credentials = options.credentials,
         .size_limit = options.asset_size_limit,
@@ -194,6 +197,7 @@ fn downloadFile(
 /// Download a file silently (no progress output), used for screenshots and thumbnails.
 ///
 /// Parameters:
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stdout output.
 /// - `allocator`: Used for HTTP buffers.
 /// - `client`: HTTP client instance.
 /// - `host`: Base URL of the openQA instance.
@@ -204,6 +208,7 @@ fn downloadFile(
 /// Errors: Returns on any download failure (non-fatal); propagates file I/O errors.
 fn downloadFileNoProgress(
     fs: anytype,
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -221,6 +226,7 @@ fn downloadFileNoProgress(
     var buf: [65536]u8 = undefined;
     const fw = sink.writer(&buf);
     const result = http_client.openQARawGet(host, url_path, .{
+        .io = io,
         .allocator = allocator,
         .credentials = options.credentials,
         .size_limit = options.asset_size_limit,
@@ -238,6 +244,7 @@ fn downloadFileNoProgress(
 /// Process a single test result detail entry (screenshot or inline text).
 ///
 /// Parameters:
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stdout output.
 /// - `allocator`: Used for path construction and HTTP buffers.
 /// - `client`: HTTP client instance.
 /// - `host`: Base URL of the openQA instance.
@@ -248,6 +255,7 @@ fn downloadFileNoProgress(
 /// Errors: Propagates allocation and file I/O errors; HTTP failures are non-fatal.
 fn downloadTestResultDetail(
     fs: anytype,
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -288,14 +296,14 @@ fn downloadTestResultDetail(
         defer allocator.free(url_path);
         const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ resultdir, screenshot });
         defer allocator.free(dest);
-        downloadFileNoProgress(fs, allocator, client, host, url_path, dest, options) catch {};
+        downloadFileNoProgress(fs, io, allocator, client, host, url_path, dest, options) catch {};
 
         if (options.with_thumbnails) {
             const thumb_url = try std.fmt.allocPrint(allocator, "/image/{s}/.thumbs/{s}", .{ md5_dir, md5_basename });
             defer allocator.free(thumb_url);
             const thumb_dest = try std.fmt.allocPrint(allocator, "{s}/thumbnails/{s}", .{ resultdir, md5_basename });
             defer allocator.free(thumb_dest);
-            downloadFileNoProgress(fs, allocator, client, host, thumb_url, thumb_dest, options) catch {};
+            downloadFileNoProgress(fs, io, allocator, client, host, thumb_url, thumb_dest, options) catch {};
         }
     } else if (item.get("text")) |text_val| {
         const filename = switch (text_val) {
@@ -323,6 +331,7 @@ fn downloadTestResultDetail(
 /// (respecting include/exclude filters) into the specified output directory.
 ///
 /// Parameters:
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stdout output.
 /// - `allocator`: General-purpose allocator for HTTP buffers and path construction.
 /// - `client`: HTTP client (injected; supports `anytype` for testability).
 /// - `host`: Base URL of the openQA instance (e.g. "https://openqa.opensuse.org").
@@ -335,6 +344,7 @@ fn downloadTestResultDetail(
 /// Errors: HTTP failures, file I/O errors, JSON parse errors, or allocation failures.
 pub fn runArchive(
     fs: anytype,
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -350,6 +360,7 @@ pub fn runArchive(
     defer allocator.free(detail_path);
 
     const resp = http_client.openQAReq(host, detail_path, .{
+        .io = io,
         .allocator = allocator,
         .credentials = options.credentials,
         .retries = options.retries,
@@ -404,7 +415,7 @@ pub fn runArchive(
                             defer allocator.free(url_path);
                             const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ type_dir, fname });
                             defer allocator.free(dest);
-                            downloadFile(fs, allocator, client, host, url_path, dest, fname, options) catch {};
+                            downloadFile(fs, io, allocator, client, host, url_path, dest, fname, options) catch {};
                         }
                     }
                 }
@@ -463,7 +474,7 @@ pub fn runArchive(
                                 if (details_val == .array) {
                                     for (details_val.array.items) |item_val| {
                                         if (item_val == .object) {
-                                            downloadTestResultDetail(fs, allocator, client, host, resultdir, item_val.object, options) catch {};
+                                            downloadTestResultDetail(fs, io, allocator, client, host, resultdir, item_val.object, options) catch {};
                                         }
                                     }
                                 }
@@ -491,7 +502,7 @@ pub fn runArchive(
                     defer allocator.free(url_path);
                     const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ resultdir, fname });
                     defer allocator.free(dest);
-                    downloadFile(fs, allocator, client, host, url_path, dest, fname, options) catch {};
+                    downloadFile(fs, io, allocator, client, host, url_path, dest, fname, options) catch {};
                 }
             }
         }
@@ -516,7 +527,7 @@ pub fn runArchive(
                     defer allocator.free(url_path);
                     const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ulogs_dir, fname });
                     defer allocator.free(dest);
-                    downloadFile(fs, allocator, client, host, url_path, dest, fname, options) catch {};
+                    downloadFile(fs, io, allocator, client, host, url_path, dest, fname, options) catch {};
                 }
             }
         }
@@ -611,7 +622,7 @@ test "downloadTestResultDetail: screenshot and thumbnail land at their paths" {
     );
     defer parsed.deinit();
 
-    try downloadTestResultDetail(&mfs, testing.allocator, &client, "http://localhost", "out/testresults", parsed.value.object, .{
+    try downloadTestResultDetail(&mfs, testing.io, testing.allocator, &client, "http://localhost", "out/testresults", parsed.value.object, .{
         .quiet = true,
         .with_thumbnails = true,
     });
@@ -627,10 +638,10 @@ test "downloadFileNoProgress: 404 leaves no file behind" {
     defer mfs.deinit();
     var client: ArchiveMockClient = .{};
 
-    try downloadFileNoProgress(&mfs, testing.allocator, &client, "http://localhost", "/image/missing.png", "out/missing.png", .{ .quiet = true });
+    try downloadFileNoProgress(&mfs, testing.io, testing.allocator, &client, "http://localhost", "/image/missing.png", "out/missing.png", .{ .quiet = true });
     try testing.expect(try mfs.stat("out/missing.png") == null);
 
-    try downloadFileNoProgress(&mfs, testing.allocator, &client, "http://localhost", "/image/present.png", "out/present.png", .{ .quiet = true });
+    try downloadFileNoProgress(&mfs, testing.io, testing.allocator, &client, "http://localhost", "/image/present.png", "out/present.png", .{ .quiet = true });
     try testing.expectEqual(@as(?u64, ArchiveMockClient.ok_body.len), try mfs.stat("out/present.png"));
 }
 
@@ -643,13 +654,13 @@ test "downloadTestResultDetail: text detail written verbatim, default when text_
         \\{"text":"step-1.txt","text_data":"hello\nworld\n"}
     );
     defer with_data.deinit();
-    try downloadTestResultDetail(&mfs, testing.allocator, &client, "http://localhost", "r", with_data.value.object, .{ .quiet = true });
+    try downloadTestResultDetail(&mfs, testing.io, testing.allocator, &client, "http://localhost", "r", with_data.value.object, .{ .quiet = true });
 
     const without_data = try parseDetail(
         \\{"text":"step-2.txt"}
     );
     defer without_data.deinit();
-    try downloadTestResultDetail(&mfs, testing.allocator, &client, "http://localhost", "r", without_data.value.object, .{ .quiet = true });
+    try downloadTestResultDetail(&mfs, testing.io, testing.allocator, &client, "http://localhost", "r", without_data.value.object, .{ .quiet = true });
 
     const c1 = try mfs.readFileAlloc(testing.allocator, "r/step-1.txt", 64);
     defer testing.allocator.free(c1);

@@ -106,7 +106,17 @@ const ProgrammableMockClient = mock_client.ProgrammableMockClient;
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
-pub export fn zig_fuzz_init() void {}
+/// Real Io for wall-clock access (HMAC timestamp) and retry backoff sleep.
+/// Created once in zig_fuzz_init; never deinit'd (process-lifetime state).
+var fuzz_threaded: std.Io.Threaded = undefined;
+
+pub export fn zig_fuzz_init() void {
+    fuzz_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
+
+fn fuzzIo() std.Io {
+    return fuzz_threaded.io();
+}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode
@@ -264,6 +274,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         "http://localhost",
         raw_path_query,
         .{
+            .io = fuzzIo(),
             .allocator = allocator,
             .method = method,
             .params = params,
@@ -305,6 +316,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
             "http://localhost",
             raw_path_query,
             .{
+                .io = fuzzIo(),
                 .allocator = allocator,
                 .credentials = creds,
                 .size_limit = size_limit,

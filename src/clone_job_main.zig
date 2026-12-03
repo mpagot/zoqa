@@ -683,6 +683,9 @@ const WalkResult = struct {
 /// Returns: A `WalkResult` containing the walker state, collected assets, and
 ///   any missing asset filenames reported by the server.
 fn walkDependencyGraph(
+    /// Io instance for wall-clock access in HMAC signing (TEMPORARY until
+    /// the output/clock seam lands).
+    io: std.Io,
     gpa: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
     resolved: anytype,
@@ -711,6 +714,7 @@ fn walkDependencyGraph(
         defer gpa.free(job_path);
 
         const get_resp = zoqa.openQAReq(resolved.from_url, job_path, .{
+            .io = io,
             .allocator = gpa,
             .method = .GET,
             .credentials = from_creds,
@@ -1018,11 +1022,14 @@ const OutputMode = enum {
 /// - `post_body`: The URL-encoded form body to send.
 /// - `final_jobs`: The final job list for output formatting.
 /// - `output_mode`: Selects between default, badge, or JSON output format.
+/// - `io`: Io instance for stdout access (TEMPORARY until the output-writer
+///   seam lands).
 ///
 /// Errors:
 ///   Returns `error` only for fatal I/O failures writing to stdout; all HTTP
 ///   and parsing errors are handled internally via `std.process.exit(1)`.
 fn postAndFormatOutput(
+    io: std.Io,
     gpa: std.mem.Allocator,
     resolved: anytype,
     host_creds: ?zoqa.config.Credentials,
@@ -1037,6 +1044,7 @@ fn postAndFormatOutput(
         .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
     };
     const post_resp = zoqa.openQAReq(resolved.host_url, "jobs", .{
+        .io = io,
         .allocator = gpa,
         .method = .POST,
         .headers = &post_form_headers,
@@ -1104,6 +1112,9 @@ fn postAndFormatOutput(
 /// Returns the size in bytes on success, `null` if the asset was not found or
 /// the metadata lacks size info, or an error on a transport or parsing failure.
 fn fetchAssetSize(
+    /// Io instance for wall-clock access in HMAC signing (TEMPORARY until
+    /// the output/clock seam lands).
+    io: std.Io,
     gpa: std.mem.Allocator,
     client: *std.http.Client,
     from_url: []const u8,
@@ -1128,6 +1139,7 @@ fn fetchAssetSize(
     defer body_aw.deinit();
 
     const stream_result = try zoqa.openQARawGet(from_url, path_buf.items, .{
+        .io = io,
         .allocator = gpa,
         .credentials = from_creds,
         .quiet = !verbose,
@@ -1174,6 +1186,7 @@ fn fetchAssetSize(
 ///
 /// Parameters:
 /// - `fs`: Filesystem backend (see `fs_utils`) for directories and asset files.
+/// - `io`: Io instance for HMAC timestamps, retry sleeps and stderr progress.
 /// - `gpa`: General-purpose allocator for path construction and HTTP I/O.
 /// - `client`: HTTP client instance (shared across requests).
 /// - `assets`: Slice of asset entries collected during the dependency walk.
@@ -1192,6 +1205,7 @@ fn fetchAssetSize(
 ///   each asset download.
 fn downloadAssets(
     fs: anytype,
+    io: std.Io,
     gpa: std.mem.Allocator,
     client: *std.http.Client,
     assets: []const zoqa.clone_job.AssetEntry,
@@ -1268,7 +1282,7 @@ fn downloadAssets(
         };
 
         var expected_size: ?u64 = null;
-        if (fetchAssetSize(gpa, client, from_url, from_creds, type_str, asset.filename, retry_cfg, verbose)) |size| {
+        if (fetchAssetSize(io, gpa, client, from_url, from_creds, type_str, asset.filename, retry_cfg, verbose)) |size| {
             expected_size = size;
         } else |err| {
             if (!allow_lengthless and !ignore_missing_assets) {
@@ -1285,6 +1299,7 @@ fn downloadAssets(
         // partial bodies (e2e CLO-98/99) and it deletes the file on any
         // terminal failure, so no partial/leftover file is left behind.
         const stream_result = zoqa.openQADownloadToFile(fs, from_url, dl_path, dest_path, .{
+            .io = io,
             .allocator = gpa,
             .credentials = from_creds,
             .quiet = !verbose,
@@ -1481,7 +1496,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Recursive dependency graph walk
-    var client = std.http.Client{ .allocator = gpa };
+    var client = std.http.Client{ .allocator = gpa, .io = init.io };
     defer client.deinit();
 
     const clone_opts = zoqa.clone_job.CloneOptions{
@@ -1495,6 +1510,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Walk dependency graph, fetch all reachable jobs.
     const walk_result = walkDependencyGraph(
+        init.io,
         gpa,
         arena_alloc,
         &resolved,
@@ -1520,6 +1536,7 @@ pub fn main(init: std.process.Init) !void {
             defer body_aw.deinit();
 
             const stream_result = zoqa.openQARawGet(resolved.from_url, vars_path, .{
+                .io = init.io,
                 .allocator = gpa,
                 .credentials = from_creds,
                 .quiet = !args.verbose,
@@ -1623,6 +1640,7 @@ pub fn main(init: std.process.Init) !void {
         const asset_dir = args.dir orelse sharedir_factory orelse "/var/lib/openqa/share/factory";
         downloadAssets(
             fs,
+            init.io,
             gpa,
             &client,
             walk_result.assets.items,
@@ -1662,6 +1680,7 @@ pub fn main(init: std.process.Init) !void {
     if (repeat_count <= 1) {
         // Single clone (default): no suffix mutation needed.
         try postAndFormatOutput(
+            init.io,
             gpa,
             &resolved,
             host_creds,
@@ -1691,6 +1710,7 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(iter_post_body);
 
             try postAndFormatOutput(
+                init.io,
                 gpa,
                 &resolved,
                 host_creds,

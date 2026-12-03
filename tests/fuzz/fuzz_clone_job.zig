@@ -138,6 +138,14 @@ const FuzzFileSink = struct {
     }
 };
 
+/// Real Io for wall-clock/sleep access during retry backoff. Created once
+/// in zig_fuzz_init; never deinit'd (process-lifetime state).
+var fuzz_threaded: std.Io.Threaded = undefined;
+
+fn fuzzIo() std.Io {
+    return fuzz_threaded.io();
+}
+
 const FuzzFileBackend = struct {
     stat_size: ?u64 = null,
     sink: FuzzFileSink,
@@ -205,7 +213,9 @@ const EncodeResult = struct {
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    fuzz_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode
@@ -396,6 +406,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
             }
 
             const download_res = zoqa.openQADownloadToFile(&backend, FROM_URL, dl_path, dest_path, .{
+                .io = fuzzIo(),
                 .allocator = allocator,
                 .credentials = null,
                 .quiet = true,

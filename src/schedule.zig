@@ -38,6 +38,8 @@ pub const ScheduleOptions = struct {
 ///      async polling), enter the monitoring loop.
 ///
 /// Parameters:
+///   - io: Io instance used for the stdout fallback (TEMPORARY until the
+///     output-writer seam lands).
 ///   - allocator: used for JSON parsing and string formatting.
 ///   - client: duck-typed HTTP client compatible with `http_client.openQAReq`.
 ///   - host: the resolved base URL of the target openQA instance.
@@ -53,6 +55,9 @@ pub const ScheduleOptions = struct {
 /// Errors:
 ///   - Any allocator or I/O error from nested monitor execution or extraction routines.
 pub fn runSchedule(
+    /// Io instance used for the stdout fallback when no `output_writer` is
+    /// set (TEMPORARY until the output-writer seam lands).
+    io: std.Io,
     /// Used for JSON parsing and string formatting.
     allocator: std.mem.Allocator,
     /// Duck-typed HTTP client. Production callers pass `*std.http.Client`;
@@ -73,6 +78,7 @@ pub fn runSchedule(
 
     // POST /api/v1/isos
     const resp = http_client.openQAReq(host, "isos", .{
+        .io = io,
         .allocator = allocator,
         .method = .POST,
         .params = params_encoded,
@@ -186,7 +192,7 @@ pub fn runSchedule(
         if (!options.monitor_jobs) return 0;
 
         // Enter monitoring loop
-        return monitor.runMonitor(allocator, client, host, job_ids, .{
+        return monitor.runMonitor(io, allocator, client, host, job_ids, .{
             .credentials = options.credentials,
             .quiet = options.quiet,
             .retries = options.retries,
@@ -207,7 +213,7 @@ pub fn runSchedule(
     } else if (scheduled_product_id != null and options.monitor_jobs) {
         // Async response with --monitor: poll for completion
         stdout.flush() catch {};
-        return asyncPollAndMonitor(allocator, client, host, scheduled_product_id.?, stdout, options);
+        return asyncPollAndMonitor(io, allocator, client, host, scheduled_product_id.?, stdout, options);
     } else if (scheduled_product_id != null) {
         // Async without --monitor: just exit 0 (no output per Perl reference behavior)
         stdout.flush() catch {};
@@ -256,6 +262,9 @@ pub fn runSchedule(
 /// Errors:
 ///   - Allocator out-of-memory errors or I/O errors from underlying operations.
 fn asyncPollAndMonitor(
+    /// Forwarded to `monitor.runMonitor` when entering the monitoring loop
+    /// (TEMPORARY until the output-writer seam lands).
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -268,6 +277,7 @@ fn asyncPollAndMonitor(
 
     while (true) {
         const poll_resp = http_client.openQAReq(host, poll_path, .{
+            .io = io,
             .allocator = allocator,
             .method = .GET,
             .credentials = options.credentials,
@@ -303,7 +313,7 @@ fn asyncPollAndMonitor(
 
         if (std.mem.eql(u8, status_str, "added") or std.mem.eql(u8, status_str, "scheduling")) {
             // Not ready yet — sleep and repeat
-            std.Thread.sleep(options.poll_interval * std.time.ns_per_s);
+            try io.sleep(std.Io.Duration.fromNanoseconds(@as(i96, @intCast(options.poll_interval)) * std.time.ns_per_s), .real);
             continue;
         }
 
@@ -345,7 +355,7 @@ fn asyncPollAndMonitor(
             defer allocator.free(job_ids);
 
             // Enter monitoring loop
-            return monitor.runMonitor(allocator, client, host, job_ids, .{
+            return monitor.runMonitor(io, allocator, client, host, job_ids, .{
                 .credentials = options.credentials,
                 .quiet = options.quiet,
                 .retries = options.retries,
@@ -712,6 +722,7 @@ test "asyncPollAndMonitor: cancelled mid-poll → exit 1, successful_job_ids sil
     var stdout: std.Io.Writer = .fixed(&stdout_buf);
 
     const exit_code = try asyncPollAndMonitor(
+        testing.io,
         allocator,
         &mock,
         "http://localhost",
@@ -748,6 +759,7 @@ test "asyncPollAndMonitor: unexpected status (not scheduled/added/scheduling/can
     var stdout: std.Io.Writer = .fixed(&stdout_buf);
 
     const exit_code = try asyncPollAndMonitor(
+        testing.io,
         allocator,
         &mock,
         "http://localhost",

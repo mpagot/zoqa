@@ -2786,11 +2786,12 @@ pub fn main(init: std.process.Init) !void {
     switch (subcmd) {
         .api => {
             // Execute the request via the library's public API entry point.
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
             const cfg = req_cfg.?;
             const resp = zoqa.openQAReq(cfg.host, cfg.path, .{
+                .io = init.io,
                 .allocator = gpa,
                 .method = cfg.method,
                 .headers = cfg.headers,
@@ -2821,10 +2822,10 @@ pub fn main(init: std.process.Init) !void {
             cfg.options.retry_sleep_s = retry_sleep_s;
             cfg.options.retry_factor = retry_factor;
 
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            zoqa.runArchive(fs, gpa, &client, cfg.host, cfg.job_id, cfg.output_path, cfg.options) catch |err| {
+            zoqa.runArchive(fs, init.io, gpa, &client, cfg.host, cfg.job_id, cfg.output_path, cfg.options) catch |err| {
                 std.debug.print("archive: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
@@ -2832,10 +2833,10 @@ pub fn main(init: std.process.Init) !void {
         },
         .monitor => {
             const cfg = &monitor_cfg.?;
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            const exit_code = zoqa.runMonitor(gpa, &client, cfg.host, cfg.job_ids, .{
+            const exit_code = zoqa.runMonitor(init.io, gpa, &client, cfg.host, cfg.job_ids, .{
                 .credentials = creds,
                 .quiet = args.quiet,
                 .retries = retries,
@@ -2852,10 +2853,10 @@ pub fn main(init: std.process.Init) !void {
         },
         .schedule => {
             const cfg = &schedule_cfg.?;
-            var client = std.http.Client{ .allocator = gpa };
+            var client = std.http.Client{ .allocator = gpa, .io = init.io };
             defer client.deinit();
 
-            const exit_code = zoqa.runSchedule(gpa, &client, cfg.host, cfg.params_encoded, .{
+            const exit_code = zoqa.runSchedule(init.io, gpa, &client, cfg.host, cfg.params_encoded, .{
                 .credentials = creds,
                 .quiet = args.quiet,
                 .retries = retries,

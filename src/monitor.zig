@@ -186,6 +186,8 @@ pub const MonitorOptions = struct {
 /// `client` is duck-typed: see `checkJobStatus` for the contract.
 ///
 /// Parameters:
+///   - io: Io instance used to reach stdout (TEMPORARY until the
+///     output-writer seam lands).
 ///   - allocator: used for per-poll state and status bookkeeping.
 ///   - client: an HTTP client compatible with `checkJobStatus`.
 ///   - host: bare hostname or full base URL of the openQA instance.
@@ -200,6 +202,7 @@ pub const MonitorOptions = struct {
 /// Errors: propagates allocation failures and stdout write failures; per-job
 /// polling errors are handled internally and surfaced via the exit code.
 pub fn runMonitor(
+    io: std.Io,
     allocator: std.mem.Allocator,
     client: anytype,
     host: []const u8,
@@ -233,6 +236,7 @@ pub fn runMonitor(
                 job_id,
                 options.follow,
                 .{
+                    .io = io,
                     .allocator = allocator,
                     .credentials = options.credentials,
                     .retries = options.retries,
@@ -263,7 +267,7 @@ pub fn runMonitor(
 
         if (!any_pending) break;
 
-        std.Thread.sleep(options.poll_interval * std.time.ns_per_s);
+        try io.sleep(std.Io.Duration.fromNanoseconds(@as(i96, @intCast(options.poll_interval)) * std.time.ns_per_s), .real);
     }
 
     return exitCodeForStatuses(final_statuses.items);

@@ -63,7 +63,17 @@ const ProgrammableMockClient = mock_client.ProgrammableMockClient;
 /// Per-iteration scratch memory (reset between seeds).
 var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 
-pub export fn zig_fuzz_init() void {}
+/// Real Io for wall-clock/sleep access during retry backoff and polling.
+/// Created once in zig_fuzz_init; never deinit'd (process-lifetime state).
+var fuzz_threaded: std.Io.Threaded = undefined;
+
+pub export fn zig_fuzz_init() void {
+    fuzz_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
+
+fn fuzzIo() std.Io {
+    return fuzz_threaded.io();
+}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode
@@ -144,6 +154,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     var null_writer: std.Io.Writer = .fixed(&null_buf);
 
     _ = zoqa.runSchedule(
+        fuzzIo(),
         arena,
         &mock,
         "http://localhost",
