@@ -123,7 +123,7 @@ const FuzzFileSink = struct {
         return self.write_error;
     }
 
-    pub fn updateTimes(self: *FuzzFileSink, _: u64, _: u64) !void {
+    pub fn touchNow(self: *FuzzFileSink) !void {
         self.updated = true;
     }
 
@@ -137,6 +137,14 @@ const FuzzFileSink = struct {
         return self.aw.writer.buffered();
     }
 };
+
+/// Real Io for wall-clock/sleep access during retry backoff. Created once
+/// in zig_fuzz_init; never deinit'd (process-lifetime state).
+var fuzz_threaded: std.Io.Threaded = undefined;
+
+fn fuzzIo() std.Io {
+    return fuzz_threaded.io();
+}
 
 const FuzzFileBackend = struct {
     stat_size: ?u64 = null,
@@ -205,7 +213,9 @@ const EncodeResult = struct {
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    fuzz_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_test - called in a tight loop by AFL++ persistent mode
@@ -285,7 +295,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
                 }
             }
             if (!found) {
-                job_obj = std.json.ObjectMap.init(allocator);
+                job_obj = .empty;
             }
 
             walker.feed(allocator, item, job_obj) catch return;
@@ -395,14 +405,15 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
                 },
             }
 
-            const download_res = zoqa.openQADownloadToFile(FROM_URL, dl_path, dest_path, .{
+            const download_res = zoqa.openQADownloadToFile(&backend, FROM_URL, dl_path, dest_path, .{
+                .io = fuzzIo(),
                 .allocator = allocator,
                 .credentials = null,
                 .quiet = true,
                 .retries = 1,
                 .retry_sleep_s = 0,
                 .allow_lengthless = false,
-            }, &client, &backend);
+            }, &client);
 
             switch (mode) {
                 0 => {
@@ -667,11 +678,11 @@ fn getIdsMap(
         }
     }
     // Synthetic: "<job_id>": job_id + 1000 for every final job.
-    var map = std.json.ObjectMap.init(allocator);
+    var map: std.json.ObjectMap = .empty;
     for (final_jobs) |job| {
         var key_buf: [32]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{job.job_id}) catch return null;
-        try map.put(key, .{ .integer = @as(i64, @intCast(job.job_id + 1000)) });
+        try map.put(allocator, key, .{ .integer = @as(i64, @intCast(job.job_id + 1000)) });
     }
     return map;
 }

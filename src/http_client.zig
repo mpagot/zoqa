@@ -55,7 +55,7 @@ pub const APIResponse = struct {
     /// as a process exit code. The CLI decides the final exit code; this
     /// function only encodes the HTTP rule that 2xx means success.
     pub fn exitCode(self: APIResponse) u8 {
-        const s = @intFromEnum(self.status);
+        const s = @backingInt(self.status);
         return if (s >= 200 and s < 300) 0 else 1;
     }
 };
@@ -65,6 +65,10 @@ pub const APIResponse = struct {
 /// `execute()` does not own any of the slices stored here; all borrowed
 /// memory must remain valid for the duration of the call.
 const Request = struct {
+    /// Io instance used for wall-clock access (HMAC timestamp). TEMPORARY
+    /// until the output/clock seam lands.
+    io: std.Io,
+
     /// General-purpose allocator used for all internal allocations (header list,
     /// body buffer, HMAC scratch buffers). The returned `APIResponse` is also allocated
     /// with this allocator and must be freed by the caller via `APIResponse.deinit()`.
@@ -181,6 +185,9 @@ fn normalizePathQuery(input: []const u8, writer: anytype) !void {
 /// The returned `ArrayList` is owned by the caller; free via
 /// `headers.deinit(allocator)`.
 fn buildHeaders(
+    /// Io instance for the wall clock (HMAC timestamp). TEMPORARY until the
+    /// output/clock seam lands.
+    io: std.Io,
     allocator: std.mem.Allocator,
     extra_headers: []const std.http.Header,
     credentials: ?config.Credentials,
@@ -214,28 +221,29 @@ fn buildHeaders(
     if (credentials) |creds| {
         // HMAC message: path + ("?" + query if query else "") + timestamp.
         // Body parameters are strictly EXCLUDED.
-        var msg_buf: std.ArrayList(u8) = .empty;
-        defer msg_buf.deinit(allocator);
-
-        const w = msg_buf.writer(allocator);
+        var raw_aw = std.Io.Writer.Allocating.init(allocator);
+        defer raw_aw.deinit();
         // Build the path + query string
-        try w.print("{s}", .{uri.path.percent_encoded});
+        try raw_aw.writer.print("{s}", .{uri.path.percent_encoded});
         if (uri.query) |q| {
-            try w.print("?{s}", .{q.percent_encoded});
+            try raw_aw.writer.print("?{s}", .{q.percent_encoded});
         }
 
-        // Normalize: %20 → +, ~ → %7E
-        const raw_path_query = try msg_buf.toOwnedSlice(allocator);
+        const raw_path_query = raw_aw.toOwnedSlice() catch return error.OutOfMemory;
         defer allocator.free(raw_path_query);
-        msg_buf.clearRetainingCapacity();
-        try normalizePathQuery(raw_path_query, w);
+
+        // Normalize: %20 → +, ~ → %7E
+        var msg_aw = std.Io.Writer.Allocating.init(allocator);
+        defer msg_aw.deinit();
+        try normalizePathQuery(raw_path_query, &msg_aw.writer);
 
         // Generate timestamp and auth headers
-        const timestamp_str = try std.fmt.bufPrint(timestamp_buf, "{d}", .{std.time.timestamp()});
+        const now_s = @divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s);
+        const timestamp_str = try std.fmt.bufPrint(timestamp_buf, "{d}", .{now_s});
         const auth_headers = auth.buildAuthHeaders(
             creds.key,
             creds.secret,
-            msg_buf.items,
+            msg_aw.written(),
             timestamp_str,
             hash_buf,
         );
@@ -277,11 +285,11 @@ fn effectivePort(uri: std.Uri) ?u16 {
 /// Return true when `a` and `b` share scheme, host and port.
 fn sameOrigin(a: std.Uri, b: std.Uri) bool {
     if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
-    var a_buf: [std.Uri.host_name_max]u8 = undefined;
-    var b_buf: [std.Uri.host_name_max]u8 = undefined;
-    const a_host = a.getHost(&a_buf) catch return false;
-    const b_host = b.getHost(&b_buf) catch return false;
-    return std.ascii.eqlIgnoreCase(a_host, b_host) and effectivePort(a) == effectivePort(b);
+    var a_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    var b_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const a_host = std.Io.net.HostName.fromUri(a, &a_buf) catch return false;
+    const b_host = std.Io.net.HostName.fromUri(b, &b_buf) catch return false;
+    return std.ascii.eqlIgnoreCase(a_host.bytes, b_host.bytes) and effectivePort(a) == effectivePort(b);
 }
 
 /// Redirect state for the request loops of `execute()` and `executeStream()`.
@@ -417,7 +425,7 @@ fn execute(req: Request, client: anytype) !APIResponse {
         const uri = try std.Uri.parse(redirect.url);
         var hash_buf: [40]u8 = undefined;
         var timestamp_buf: [32]u8 = undefined;
-        var headers = try buildHeaders(req.allocator, req.headers, redirect.credentials, uri, &hash_buf, &timestamp_buf, true);
+        var headers = try buildHeaders(req.io, req.allocator, req.headers, redirect.credentials, uri, &hash_buf, &timestamp_buf, true);
         defer headers.deinit(req.allocator);
 
         if (req.verbose) {
@@ -436,7 +444,7 @@ fn execute(req: Request, client: anytype) !APIResponse {
         }) catch |err| {
             if (!req.quiet) std.debug.print("Connection error: {s}\n", .{@errorName(err)});
             if (attempt >= req.retries) return err;
-            try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+            try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
             continue;
         };
         defer http_req.deinit();
@@ -448,21 +456,21 @@ fn execute(req: Request, client: anytype) !APIResponse {
             http_req.sendBodyComplete(body_mut) catch |err| {
                 if (!req.quiet) std.debug.print("sendBodyComplete with alloc error: {s}\n", .{@errorName(err)});
                 if (attempt >= req.retries) return err;
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             };
         } else if (method.requestHasBody()) {
             http_req.sendBodyComplete(&.{}) catch |err| {
                 if (!req.quiet) std.debug.print("sendBodyComplete error: {s}\n", .{@errorName(err)});
                 if (attempt >= req.retries) return err;
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             };
         } else {
             http_req.sendBodiless() catch |err| {
                 if (!req.quiet) std.debug.print("sendBodiless error: {s}\n", .{@errorName(err)});
                 if (attempt >= req.retries) return err;
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             };
         }
@@ -472,13 +480,13 @@ fn execute(req: Request, client: anytype) !APIResponse {
         var response = http_req.receiveHead(&.{}) catch |err| {
             if (!req.quiet) std.debug.print("Response error: {s}\n", .{@errorName(err)});
             if (attempt >= req.retries) return err;
-            try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+            try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
             continue;
         };
 
         const status = response.head.status;
         if (isFollowableRedirect(status)) {
-            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @intFromEnum(status), response.head.location orelse "-" });
+            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @backingInt(status), response.head.location orelse "-" });
             try redirect.follow(response.head.location);
             // Same rule as std.http.Client (RFC 9110 §15.4).
             if (status == .see_other or (method == .POST and (status == .moved_permanently or status == .found))) {
@@ -493,7 +501,7 @@ fn execute(req: Request, client: anytype) !APIResponse {
         if (isRetryableStatus(response.head.status)) {
             if (attempt < req.retries) {
                 const override = retryAfterSeconds(response.head);
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, override);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, override);
                 continue;
             }
         }
@@ -710,7 +718,7 @@ fn executeStream(
         const uri = try std.Uri.parse(redirect.url);
         var hash_buf: [40]u8 = undefined;
         var timestamp_buf: [32]u8 = undefined;
-        var headers = try buildHeaders(req.allocator, req.headers, redirect.credentials, uri, &hash_buf, &timestamp_buf, false);
+        var headers = try buildHeaders(req.io, req.allocator, req.headers, redirect.credentials, uri, &hash_buf, &timestamp_buf, false);
         defer headers.deinit(req.allocator);
 
         if (req.verbose) {
@@ -726,7 +734,7 @@ fn executeStream(
             .redirect_behavior = .unhandled,
         }) catch |err| {
             if (attempt < req.retries) {
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             }
             if (!req.quiet) std.debug.print("Connection error: {s}\n", .{@errorName(err)});
@@ -736,7 +744,7 @@ fn executeStream(
 
         http_req.sendBodiless() catch |err| {
             if (attempt < req.retries) {
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             }
             if (!req.quiet) std.debug.print("Send error: {s}\n", .{@errorName(err)});
@@ -745,7 +753,7 @@ fn executeStream(
 
         var response = http_req.receiveHead(&.{}) catch |err| {
             if (attempt < req.retries) {
-                try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, null);
+                try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, null);
                 continue;
             }
             if (!req.quiet) std.debug.print("Response error: {s}\n", .{@errorName(err)});
@@ -755,7 +763,7 @@ fn executeStream(
         // Follow redirects before anything reaches `writer`; the redirect
         // body is discarded by `http_req.deinit()`.
         if (isFollowableRedirect(response.head.status)) {
-            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @intFromEnum(response.head.status), response.head.location orelse "-" });
+            if (req.verbose) std.debug.print("< {d} Location: {s}\n", .{ @backingInt(response.head.status), response.head.location orelse "-" });
             try redirect.follow(response.head.location);
             followed_redirect = true;
             continue;
@@ -766,7 +774,7 @@ fn executeStream(
         // untouched: it is safe to retry.
         if (isRetryableStatus(response.head.status) and attempt < req.retries) {
             const override = retryAfterSeconds(response.head);
-            try sleepForRetry(attempt, req.retry_sleep_s, req.retry_factor, override);
+            try sleepForRetry(req.io, attempt, req.retry_sleep_s, req.retry_factor, override);
             continue;
         }
 
@@ -834,6 +842,12 @@ fn executeStream(
 }
 
 /// Extract and parse `Retry-After` header from response head (if present and integer).
+///
+/// Parameters:
+///   - head: response head exposing `iterateHeaders()` (duck-typed).
+///
+/// Returns: the delay in seconds, or null when the header is absent or not
+///   a whole non-negative integer.
 pub fn retryAfterSeconds(head: anytype) ?u64 {
     var hit = head.iterateHeaders();
     while (hit.next()) |hdr| {
@@ -847,6 +861,11 @@ pub fn retryAfterSeconds(head: anytype) ?u64 {
 /// Returns true when the API or asset-download response status is transient and worth retrying.
 /// Covers request timeout (408), rate limiting (429), and server/gateway
 /// errors (500, 502, 503, 504).
+///
+/// Parameters:
+///   - status: HTTP response status code.
+///
+/// Returns: true when the status is transient and worth retrying.
 pub fn isRetryableStatus(status: std.http.Status) bool {
     return switch (status) {
         .request_timeout, .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => true,
@@ -858,6 +877,11 @@ pub fn isRetryableStatus(status: std.http.Status) bool {
 /// Accepts whole non-negative integers (delay-seconds, RFC 9110 §10.2.3).
 /// Non-integer values (including HTTP-dates) return `null` (caller falls back
 /// to computed backoff).
+///
+/// Parameters:
+///   - value: raw `Retry-After` header value.
+///
+/// Returns: the delay in seconds, or null for empty/non-integer values.
 pub fn parseRetryAfter(value: []const u8) ?u64 {
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -873,6 +897,14 @@ pub const RETRY_AFTER_CAP_S: u64 = 60;
 /// Compute retry delay in nanoseconds.
 /// If `override_s` is provided (e.g. from `Retry-After`), it is capped at `RETRY_AFTER_CAP_S` (60 s).
 /// Otherwise, computes exponential backoff `sleep_s * factor^attempt` in ns, saturating at `maxInt(u64)`.
+///
+/// Parameters:
+///   - attempt: zero-based retry attempt number.
+///   - sleep_s: base delay in seconds (0 disables backoff).
+///   - factor: exponential growth factor per attempt.
+///   - override_s: server-supplied delay in seconds, or null to compute.
+///
+/// Returns: the delay in nanoseconds, capped as described above.
 pub fn retryDelayNs(attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) u64 {
     if (override_s) |ov| {
         const clamped: u64 = @min(ov, RETRY_AFTER_CAP_S);
@@ -888,11 +920,17 @@ pub fn retryDelayNs(attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) u
     return @intFromFloat(ns_f);
 }
 
-fn sleepForRetry(attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) !void {
-    std.Thread.sleep(retryDelayNs(attempt, sleep_s, factor, override_s));
+fn sleepForRetry(io: std.Io, attempt: u32, sleep_s: f64, factor: f64, override_s: ?u64) !void {
+    const ns = retryDelayNs(attempt, sleep_s, factor, override_s);
+    try io.sleep(std.Io.Duration.fromNanoseconds(@intCast(ns)), .real);
 }
 
 /// Returns true if the path ends with `.htm` or `.html` (case-insensitive).
+///
+/// Parameters:
+///   - path: file path or URL to inspect.
+///
+/// Returns: true when the path ends with `.htm` or `.html`.
 pub fn hasHtmlExtension(path: []const u8) bool {
     if (path.len >= 5 and std.ascii.eqlIgnoreCase(path[path.len - 5 ..], ".html")) return true;
     if (path.len >= 4 and std.ascii.eqlIgnoreCase(path[path.len - 4 ..], ".htm")) return true;
@@ -901,18 +939,22 @@ pub fn hasHtmlExtension(path: []const u8) bool {
 
 test "normalizePathQuery: %20 becomes plus, tilde becomes %7E" {
     const testing = std.testing;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    try normalizePathQuery("/api/v1/jobs?name=hello%20world&t=~1", buf.writer(testing.allocator));
-    try testing.expectEqualStrings("/api/v1/jobs?name=hello+world&t=%7E1", buf.items);
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try normalizePathQuery("/api/v1/jobs?name=hello%20world&t=~1", &aw.writer);
+    var out = aw.toArrayList();
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("/api/v1/jobs?name=hello+world&t=%7E1", out.items);
 }
 
 test "normalizePathQuery: no substitutions needed" {
     const testing = std.testing;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    try normalizePathQuery("/api/v1/jobs?limit=10", buf.writer(testing.allocator));
-    try testing.expectEqualStrings("/api/v1/jobs?limit=10", buf.items);
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try normalizePathQuery("/api/v1/jobs?limit=10", &aw.writer);
+    var out = aw.toArrayList();
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("/api/v1/jobs?limit=10", out.items);
 }
 
 test "execute: MockClient returns APIResponse" {
@@ -979,6 +1021,7 @@ test "execute: MockClient returns APIResponse" {
 
     var mock: MockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/api/v1/jobs",
@@ -1008,6 +1051,10 @@ test "execute: MockClient returns APIResponse" {
 /// caller must ensure these remain valid for the duration of the
 /// `openQAReq` call. There is no `deinit`; nothing needs to be freed.
 pub const CallOptions = struct {
+    /// Io instance used for wall-clock access (HMAC timestamp). TEMPORARY
+    /// until the output/clock seam lands.
+    io: std.Io,
+
     /// General-purpose allocator used by `openQAReq` for all internal
     /// allocations. Must remain valid until `APIResponse.deinit()` is called.
     allocator: std.mem.Allocator,
@@ -1260,15 +1307,18 @@ const ProgressStreamTap = struct {
     inner: *std.Io.Writer,
     meter: *ProgressMeter,
     renderer: *ProgressTerminalRenderer,
+    /// Wall-clock source for the render throttle.
+    io: std.Io,
     w: std.Io.Writer,
 
     /// Wrap `inner` with progress accounting. `buffer` is the tap's own
     /// write buffer (managed by the default `rebase`/`flush`).
-    pub fn init(inner: *std.Io.Writer, meter: *ProgressMeter, renderer: *ProgressTerminalRenderer, buffer: []u8) ProgressStreamTap {
+    pub fn init(inner: *std.Io.Writer, meter: *ProgressMeter, renderer: *ProgressTerminalRenderer, buffer: []u8, io: std.Io) ProgressStreamTap {
         return .{
             .inner = inner,
             .meter = meter,
             .renderer = renderer,
+            .io = io,
             .w = .{
                 .buffer = buffer,
                 .vtable = &.{ .drain = drain },
@@ -1315,7 +1365,7 @@ const ProgressStreamTap = struct {
     /// Account `n` bytes and render a progress event when the meter's
     /// throttle gates are satisfied.
     fn account(self: *ProgressStreamTap, n: u64) void {
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = @as(i64, @intCast(@divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_ms)));
         if (self.meter.update(n, now_ms)) |payload| {
             self.renderer.renderProgress(payload.done, payload.total, payload.pct) catch {};
             self.meter.markRendered(now_ms, payload.pct);
@@ -1325,6 +1375,10 @@ const ProgressStreamTap = struct {
 
 /// Options for `openQARawGet`.
 pub const RawGetOptions = struct {
+    /// Io instance used for wall-clock access (HMAC timestamp). TEMPORARY
+    /// until the output/clock seam lands.
+    io: std.Io,
+
     allocator: std.mem.Allocator,
     credentials: ?config.Credentials = null,
     size_limit: ?u64 = null,
@@ -1389,6 +1443,7 @@ pub fn openQARawGet(
     defer opts.allocator.free(url);
 
     const req = Request{
+        .io = opts.io,
         .allocator = opts.allocator,
         .method = .GET,
         .url = url,
@@ -1430,6 +1485,7 @@ fn isRemoteComplete(url: []const u8, size: u64, opts: RawGetOptions, client: any
     const range_val = try std.fmt.bufPrint(&range_buf, "bytes={d}-", .{size});
     const range_headers = [_]std.http.Header{.{ .name = "Range", .value = range_val }};
     const req = Request{
+        .io = opts.io,
         .allocator = opts.allocator,
         .method = .GET,
         .url = url,
@@ -1476,18 +1532,18 @@ fn isRemoteComplete(url: []const u8, size: u64, opts: RawGetOptions, client: any
 /// error no partial destination file is left behind.
 ///
 /// Parameters:
-///   - backend: a file backend providing `stat`, `create`, and `delete`
-///     methods (see `fs_utils.RealFileBackend`). `create` returns a
-///     `FileSink` (see `fs_utils.RealFileSink`) that the state machine
-///     uses for the data path. Production code passes
-///     `fs_utils.RealFileBackend`; unit tests pass a mock.
+///   - fs: a filesystem backend satisfying the `fs_utils` contract
+///     (`stat`, `create`, `delete`, `touch`, `makePath`, `readFileAlloc`).
+///     `create` returns a sink (see `fs_utils.RealSink`) that the
+///     state machine uses for the data path. Production code passes
+///     `fs_utils.RealFs`; unit tests pass a mock or `MemoryFs`.
 pub fn openQADownloadToFile(
+    fs: anytype,
     host: []const u8,
     absolute_path: []const u8, // must start with "/"
     dest_path: []const u8,
     opts: RawGetOptions,
     client: anytype,
-    backend: anytype,
 ) !StreamResult {
     const host_res = try config.resolveHost(opts.allocator, false, false, false, host);
     defer if (host_res.allocated) opts.allocator.free(host_res.url);
@@ -1502,14 +1558,14 @@ pub fn openQADownloadToFile(
     // This avoids re-fetching large already-present assets (multi-GB HDD images)
     // on every re-clone. The check is gated on the file existing with size > 0,
     // so fresh downloads (empty destination) take the normal streaming path below.
-    if (backend.stat(dest_path)) |maybe_size| {
+    if (fs.stat(dest_path)) |maybe_size| {
         if (maybe_size) |size| {
             if (size > 0) {
                 if (isRemoteComplete(url, size, opts, client)) |complete| {
                     if (complete) {
                         // Already complete on disk: skip the body transfer and touch
                         // mtime to delay openQA's asset-cleanup cron.
-                        try backend.touch(dest_path);
+                        try fs.touch(dest_path);
                         if (opts.progress) |prog| {
                             var r = ProgressTerminalRenderer.init(prog.label, prog.out);
                             try r.renderSkip();
@@ -1529,6 +1585,7 @@ pub fn openQADownloadToFile(
     // A single streaming attempt: retries are disabled on the inner request so
     // that THIS loop is the sole retry authority (avoids double-retrying).
     const req = Request{
+        .io = opts.io,
         .allocator = opts.allocator,
         .method = .GET,
         .url = url,
@@ -1554,7 +1611,7 @@ pub fn openQADownloadToFile(
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
         const outcome: Outcome = blk: {
-            var sink = backend.create(dest_path) catch |err| break :blk .{ .failed = err };
+            var sink = fs.create(dest_path) catch |err| break :blk .{ .failed = err };
             defer sink.close();
 
             var file_buf: [65536]u8 = undefined;
@@ -1565,7 +1622,7 @@ pub fn openQADownloadToFile(
                 var meter = ProgressMeter.init(opts.expected_size);
                 var renderer = ProgressTerminalRenderer.init(prog.label, prog.out);
                 var tap_buf: [65536]u8 = undefined;
-                var tap = ProgressStreamTap.init(w, &meter, &renderer, &tap_buf);
+                var tap = ProgressStreamTap.init(w, &meter, &renderer, &tap_buf, opts.io);
 
                 const res = executeStream(req, client, &tap.w, &cl) catch |err| {
                     renderer.abort() catch {};
@@ -1596,9 +1653,8 @@ pub fn openQADownloadToFile(
                         renderer.abort() catch {};
                         break :blk .{ .failed = err };
                     };
-                    // Update file timestamps to current system time to delay openQA's asset-cleanup cron.
-                    const now_ns = @as(u64, @intCast(std.time.nanoTimestamp()));
-                    sink.updateTimes(now_ns, now_ns) catch |err| {
+                    // Touch mtime to now to delay openQA's asset-cleanup cron.
+                    sink.touchNow() catch |err| {
                         renderer.abort() catch {};
                         break :blk .{ .failed = err };
                     };
@@ -1635,9 +1691,8 @@ pub fn openQADownloadToFile(
                 if (res.status == .ok) {
                     // Flush before the deferred close so the file is complete on disk.
                     w.flush() catch |err| break :blk .{ .failed = err };
-                    // Update file timestamps to current system time to delay openQA's asset-cleanup cron.
-                    const now_ns = @as(u64, @intCast(std.time.nanoTimestamp()));
-                    sink.updateTimes(now_ns, now_ns) catch |err| break :blk .{ .failed = err };
+                    // Touch mtime to now to delay openQA's asset-cleanup cron.
+                    sink.touchNow() catch |err| break :blk .{ .failed = err };
                     break :no_progress .{ .done = res };
                 }
 
@@ -1654,16 +1709,16 @@ pub fn openQADownloadToFile(
         switch (outcome) {
             .done => |result| return result,
             .terminal => |result| {
-                backend.delete(dest_path);
+                fs.delete(dest_path);
                 return result;
             },
             .failed => |err| {
-                backend.delete(dest_path);
+                fs.delete(dest_path);
                 return err;
             },
             .retry => |ra| {
-                backend.delete(dest_path);
-                try sleepForRetry(attempt, opts.retry_sleep_s, opts.retry_factor, ra);
+                fs.delete(dest_path);
+                try sleepForRetry(opts.io, attempt, opts.retry_sleep_s, opts.retry_factor, ra);
             },
         }
     }
@@ -1724,6 +1779,7 @@ pub fn openQAReq(
         null;
 
     const req = Request{
+        .io = opts.io,
         .allocator = opts.allocator,
         .method = opts.method,
         .url = final_url,
@@ -1810,9 +1866,9 @@ const TestMockClient = struct {
         }
     };
 
-    captured_url: [1024]u8 = [_]u8{0} ** 1024,
+    captured_url: [1024]u8 = std.mem.zeroes([1024]u8),
     captured_url_len: usize = 0,
-    captured_body: [1024]u8 = [_]u8{0} ** 1024,
+    captured_body: [1024]u8 = std.mem.zeroes([1024]u8),
     captured_body_len: usize = 0,
     captured_method: std.http.Method = .GET,
     captured_bodiless: bool = false,
@@ -1822,25 +1878,17 @@ const TestMockClient = struct {
     fn request(self: *Self, method: std.http.Method, uri: std.Uri, _: anytype) !*MockResponse {
         self.response = .{ .parent = self };
         self.captured_method = method;
-        var buf: [1024]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&buf);
-        const writer = stream.writer();
-        writer.writeAll(uri.scheme) catch {};
-        writer.writeAll("://") catch {};
-        if (uri.host) |h| {
-            writer.writeAll(h.percent_encoded) catch {};
-        }
-        if (uri.port) |p| {
-            writer.print(":{d}", .{p}) catch {};
-        }
-        writer.writeAll(uri.path.percent_encoded) catch {};
+        var w: std.Io.Writer = .fixed(&self.captured_url);
+        w.writeAll(uri.scheme) catch {};
+        w.writeAll("://") catch {};
+        if (uri.host) |h| w.writeAll(h.percent_encoded) catch {};
+        if (uri.port) |p| w.print(":{d}", .{p}) catch {};
+        w.writeAll(uri.path.percent_encoded) catch {};
         if (uri.query) |q| {
-            writer.writeByte('?') catch {};
-            writer.writeAll(q.percent_encoded) catch {};
+            w.writeByte('?') catch {};
+            w.writeAll(q.percent_encoded) catch {};
         }
-        const len = stream.pos;
-        @memcpy(self.captured_url[0..len], buf[0..len]);
-        self.captured_url_len = len;
+        self.captured_url_len = w.end;
         return &self.response.?;
     }
 
@@ -1859,6 +1907,7 @@ test "openQAReq: basic URL construction from host and path" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "jobs", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock);
     defer resp.deinit();
@@ -1867,12 +1916,27 @@ test "openQAReq: basic URL construction from host and path" {
     try testing.expect(mock.captured_method == .GET);
 }
 
+test "openQAReq: port in host is kept in the request URL" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var mock: TestMockClient = .{};
+
+    const resp = try openQAReq("http://localhost:9526", "jobs", .{
+        .io = std.testing.io,
+        .allocator = allocator,
+    }, &mock);
+    defer resp.deinit();
+
+    try testing.expectEqualStrings("http://localhost:9526/api/v1/jobs", mock.getCapturedUrl());
+}
+
 test "openQAReq: leading slash in path is stripped" {
     const testing = std.testing;
     const allocator = testing.allocator;
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "/jobs/1234", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock);
     defer resp.deinit();
@@ -1886,6 +1950,7 @@ test "openQAReq: GET params appended as query string" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "jobs", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .params = "DISTRI=sle&VERSION=15",
@@ -1905,6 +1970,7 @@ test "openQAReq: DELETE params appended as query string" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "assets/42", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .DELETE,
         .params = "force=1",
@@ -1923,6 +1989,7 @@ test "openQAReq: POST params used as body (no explicit body)" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "isos", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .POST,
         .params = "DISTRI=test&VERSION=1",
@@ -1939,6 +2006,7 @@ test "openQAReq: POST explicit body takes precedence over params" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "jobs", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .POST,
         .params = "ignored=true",
@@ -1961,6 +2029,7 @@ test "openQAReq: body on GET is rejected cleanly (no panic)" {
     var mock: TestMockClient = .{};
 
     const result = openQAReq("http://localhost", "jobs/overview", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .body = "hello",
@@ -1978,6 +2047,7 @@ test "openQAReq: body on DELETE is rejected cleanly" {
     var mock: TestMockClient = .{};
 
     const result = openQAReq("http://localhost", "assets/42", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .DELETE,
         .body = "{}",
@@ -1992,6 +2062,7 @@ test "openQAReq: PUT params routed as body" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "jobs/1", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .PUT,
         .params = "STATE=done",
@@ -2008,6 +2079,7 @@ test "openQAReq: no params produces clean URL and null body" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "workers", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock);
     defer resp.deinit();
@@ -2023,6 +2095,7 @@ test "openQAReq: bare hostname gets https:// prefix" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("openqa.opensuse.org", "jobs", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock);
     defer resp.deinit();
@@ -2036,6 +2109,7 @@ test "openQAReq: response fields are propagated" {
     var mock: TestMockClient = .{};
 
     const resp = try openQAReq("http://localhost", "jobs", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock);
     defer resp.deinit();
@@ -2054,6 +2128,7 @@ test "openQARawGet: URL construction without /api/v1/ prefix" {
     var w: std.Io.Writer = .fixed(&buf);
 
     _ = openQARawGet("http://localhost", "/tests/123/asset/repo/file.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
     }, &mock, &w, null) catch {};
 
@@ -2076,6 +2151,7 @@ test "openQARawGet: HMAC auth headers attached when credentials provided" {
     var w: std.Io.Writer = .fixed(&buf);
 
     _ = openQARawGet("http://localhost", "/tests/123/file.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = creds,
     }, &mock, &w, null) catch {};
@@ -2162,6 +2238,7 @@ test "execute: hop-by-hop headers are excluded from response_headers" {
 
     var mock: MockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/api/v1/jobs",
@@ -2189,7 +2266,7 @@ test "execute: hop-by-hop headers are excluded from response_headers" {
 // (drain, splat, buffered bytes). No hand-written vtable, no @fieldParentPtr.
 const MockFileSink = struct {
     aw: std.Io.Writer.Allocating,
-    updated: bool = false,
+    touched: bool = false,
     write_error: ?anyerror = null,
 
     pub fn init(allocator: std.mem.Allocator) MockFileSink {
@@ -2206,9 +2283,9 @@ const MockFileSink = struct {
         return self.write_error;
     }
 
-    /// Record that timestamps were updated.
-    pub fn updateTimes(self: *MockFileSink, _: u64, _: u64) !void {
-        self.updated = true;
+    /// Record that the mtime was touched to now.
+    pub fn touchNow(self: *MockFileSink) !void {
+        self.touched = true;
     }
 
     /// No-op close (the state machine calls this after each attempt).
@@ -2245,7 +2322,7 @@ const MockFileBackend = struct {
     // a previous attempt and wipe a pre-set `write_error`.
     pub fn create(self: *MockFileBackend, _: []const u8) !*MockFileSink {
         self.sink.aw.clearRetainingCapacity();
-        self.sink.updated = false;
+        self.sink.touched = false;
         return &self.sink;
     }
 
@@ -2265,20 +2342,21 @@ test "openQADownloadToFile: successful download and mtime touch" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
         .allow_lengthless = true,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
 
     // Verify the sink received data (TestMockClient's MockReader returns "{}")
     try testing.expect(backend.sink.written().len > 0);
     // Verify timestamps were updated
-    try testing.expect(backend.sink.updated);
+    try testing.expect(backend.sink.touched);
 }
 
 // Shared reusable pieces for the skip-probe mocks below: a response whose
@@ -2400,6 +2478,7 @@ const redirect_test_creds = config.Credentials{
 /// Build a streaming GET for the redirect tests.
 fn redirectTestRequest(url: []const u8) Request {
     return .{
+        .io = std.testing.io,
         .allocator = std.testing.allocator,
         .method = .GET,
         .url = url,
@@ -2557,13 +2636,14 @@ test "openQADownloadToFile: redirect errors are not retried" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    try testing.expectError(error.TooManyHttpRedirects, openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    try testing.expectError(error.TooManyHttpRedirects, openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2,
         .retry_sleep_s = 0,
-    }, &mock, &backend));
+    }, &mock));
     // One chain only (not one per retry), and no partial file left behind.
     try testing.expectEqual(@as(usize, max_redirects + 1), mock.call_count);
     try testing.expect(backend.deleted);
@@ -2590,12 +2670,13 @@ test "openQADownloadToFile: skips re-download when source replies 416 directly" 
     backend.stat_size = 16;
 
     var mock: CompleteMock = .{};
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // Skip path: no data written to the sink.
@@ -2620,12 +2701,13 @@ test "openQADownloadToFile: skip probe follows the 302 redirect via a ranged GET
         .{ .status = .found, .location = "/assets/hdd/x.qcow2" },
         .{ .status = .range_not_satisfiable },
     } };
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/hdd/x.qcow2", "dest.qcow2", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/hdd/x.qcow2", "dest.qcow2", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = redirect_test_creds,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // The probe is a GET that followed the redirect, signed for the target.
@@ -2652,13 +2734,14 @@ test "openQADownloadToFile: re-downloads when source does not report complete" {
     defer backend.sink.deinit();
     backend.stat_size = 18;
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/1/asset/iso/x.iso", "dest.iso", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
         .allow_lengthless = true,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // The sink should contain "{}" (the mock's body), not the stale content.
@@ -2726,6 +2809,7 @@ test "executeStream: returns error.HttpTransferTruncated on short read" {
 
     var mock: TruncatedMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/api/v1/jobs",
@@ -2806,14 +2890,15 @@ test "openQADownloadToFile: retries on error.HttpTransferTruncated and deletes p
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2, // 2 retries = 3 total attempts
         .retry_sleep_s = 0.001, // extremely fast
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // Should exhaust retries and propagate the error.
     try testing.expectError(error.HttpTransferTruncated, result);
@@ -2889,14 +2974,15 @@ test "openQADownloadToFile: NoSpaceLeft is terminal (no retry)" {
     // Pre-set the sink's write error to simulate a full disk.
     backend.sink.write_error = error.NoSpaceLeft;
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2, // 2 retries = 3 total attempts (if buggy)
         .retry_sleep_s = 0.001,
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // NoSpaceLeft is terminal: exactly 1 attempt, no retry.
     try testing.expectEqual(@as(u32, 1), mock.attempts);
@@ -2973,12 +3059,13 @@ test "openQADownloadToFile: body larger than 64 KiB exercises the drain path" {
     var backend = MockFileBackend.init(allocator);
     defer backend.sink.deinit();
 
-    const res = try openQADownloadToFile("http://localhost", "/tests/123/big.bin", "dest.bin", .{
+    const res = try openQADownloadToFile(&backend, "http://localhost", "/tests/123/big.bin", "dest.bin", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 0,
-    }, &mock, &backend);
+    }, &mock);
 
     try testing.expect(res.status == .ok);
     // All 128 KiB must be in the sink (no truncation, no reordering).
@@ -3051,14 +3138,15 @@ test "openQADownloadToFile: writeError NoSpaceLeft is terminal and deletes the f
     // Pre-set the sink's write error to simulate a full disk.
     backend.sink.write_error = error.NoSpaceLeft;
 
-    const result = openQADownloadToFile("http://localhost", "/tests/123/file.txt", "dest.txt", .{
+    const result = openQADownloadToFile(&backend, "http://localhost", "/tests/123/file.txt", "dest.txt", .{
+        .io = std.testing.io,
         .allocator = allocator,
         .credentials = null,
         .quiet = true,
         .retries = 2,
         .retry_sleep_s = 0.001,
         .retry_factor = 1.0,
-    }, &mock, &backend);
+    }, &mock);
 
     // writeError() takes precedence: the result is NoSpaceLeft, not WriteFailed.
     try testing.expectError(error.NoSpaceLeft, result);
@@ -3121,6 +3209,7 @@ test "executeStream: fails with LengthRequired if lengthless and not allowed" {
 
     var mock: LengthlessMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/api/v1/jobs",
@@ -3191,6 +3280,7 @@ test "executeStream: succeeds when lengthless and allowed" {
 
     var mock: LengthlessMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/api/v1/jobs",
@@ -3258,6 +3348,7 @@ test "executeStream: fails with HttpTransferTruncated when bytes written < expec
 
     var mock: TruncatedMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/tests/1/asset/iso/test.iso",
@@ -3327,6 +3418,7 @@ test "executeStream: lengthless 404 response with expected_size set returns not_
 
     var mock: NotFoundMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/tests/1/asset/iso/missing.iso",
@@ -3581,7 +3673,7 @@ test "ProgressStreamTap: transparent byte passthrough" {
     var meter = ProgressMeter.init(100);
     var renderer = ProgressTerminalRenderer.init("t", &inner.writer);
     var tap_buf: [64]u8 = undefined;
-    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf);
+    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf, std.testing.io);
 
     const payload = "hello world, this is a tap test";
     try tap.writer().writeAll(payload);
@@ -3601,7 +3693,7 @@ test "ProgressStreamTap: splat passthrough and accounting" {
     var meter = ProgressMeter.init(10);
     var renderer = ProgressTerminalRenderer.init("t", &inner.writer);
     var tap_buf: [8]u8 = undefined;
-    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf);
+    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf, std.testing.io);
 
     // Splat write: 5 x "ab" = 10 bytes.
     var splat_data = [_][]const u8{"ab"};
@@ -3625,7 +3717,7 @@ test "ProgressStreamTap: large write across buffer boundary" {
     var meter = ProgressMeter.init(1024);
     var renderer = ProgressTerminalRenderer.init("t", &inner.writer);
     var tap_buf: [16]u8 = undefined;
-    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf);
+    var tap = ProgressStreamTap.init(&inner.writer, &meter, &renderer, &tap_buf, std.testing.io);
 
     var big: [1000]u8 = undefined;
     @memset(&big, 0x42);
@@ -3730,6 +3822,7 @@ test "executeStream: reject_html returns error.UnexpectedHtmlResponse on text/ht
 
     var mock: HtmlMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/tests/1/asset/hdd/disk.qcow2",
@@ -3798,6 +3891,7 @@ test "executeStream: retry_after_s is captured before Head.invalidateStrings()" 
 
     var mock: RetryAfterMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/tests/1/asset/hdd/disk.qcow2",
@@ -3825,7 +3919,7 @@ test "buildHeaders: R1 regression - always exactly one Accept header" {
 
     // Default: Accept: application/json added automatically
     {
-        var headers = try buildHeaders(allocator, &.{}, null, uri, &hash_buf, &timestamp_buf, false);
+        var headers = try buildHeaders(std.testing.io, allocator, &.{}, null, uri, &hash_buf, &timestamp_buf, false);
         defer headers.deinit(allocator);
 
         var accept_count: usize = 0;
@@ -3843,7 +3937,7 @@ test "buildHeaders: R1 regression - always exactly one Accept header" {
     // Custom Accept header provided by caller: caller value wins, still exactly 1 Accept
     {
         const custom_headers = [_]std.http.Header{.{ .name = "Accept", .value = "text/plain" }};
-        var headers = try buildHeaders(allocator, &custom_headers, null, uri, &hash_buf, &timestamp_buf, false);
+        var headers = try buildHeaders(std.testing.io, allocator, &custom_headers, null, uri, &hash_buf, &timestamp_buf, false);
         defer headers.deinit(allocator);
 
         var accept_count: usize = 0;

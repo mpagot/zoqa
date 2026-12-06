@@ -202,7 +202,7 @@ pub fn assignExistingDeps(
         // does not leak, only as long as the arena is really an arena allocator
         if (!first) try buf.append(arena, ',');
         first = false;
-        try std.fmt.format(buf.writer(arena), "{d}", .{dep_id});
+        try buf.print(arena, "{d}", .{dep_id});
     }
 
     // Remove any existing entry with this key
@@ -491,7 +491,7 @@ pub fn formatOutput(
     if (job_count == 1) {
         try out.appendSlice(allocator, "1 job has been created:\n");
     } else {
-        try std.fmt.format(out.writer(allocator), "{d} jobs have been created:\n", .{job_count});
+        try out.print(allocator, "{d} jobs have been created:\n", .{job_count});
     }
 
     // Collect entries and sort by original ID (ascending)
@@ -533,7 +533,7 @@ pub fn formatOutput(
 
     // Format each line
     for (entries.items) |e| {
-        try std.fmt.format(out.writer(allocator), " - {s} -> {s}/tests/{d}\n", .{
+        try out.print(allocator, " - {s} -> {s}/tests/{d}\n", .{
             e.name, host_url, e.new_id,
         });
     }
@@ -566,15 +566,14 @@ pub fn formatExportCommand(
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
-    const w = out.writer(allocator);
-    try std.fmt.format(w, "zoqa api --host '{s}' -X POST jobs", .{dest_host});
+    try out.print(allocator, "zoqa api --host '{s}' -X POST jobs", .{dest_host});
 
     for (collected_jobs) |entry| {
         var id_buf: [20]u8 = undefined;
         const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{entry.job_id}) catch unreachable;
 
         for (entry.settings.items) |s| {
-            try std.fmt.format(w, " '{s}:{s}={s}'", .{ s.key, id_str, s.value });
+            try out.print(allocator, " '{s}:{s}={s}'", .{ s.key, id_str, s.value });
         }
     }
 
@@ -643,9 +642,8 @@ pub fn formatBadgeOutput(
         }
     }.lessThan);
 
-    const w = out.writer(allocator);
     for (entries.items) |e| {
-        try std.fmt.format(w, "* [![{s}]({s}/tests/{d}/badge?label={s})]({s}/tests/{d})\n", .{
+        try out.print(allocator, "* [![{s}]({s}/tests/{d}/badge?label={s})]({s}/tests/{d})\n", .{
             e.name, host_url, e.new_id, e.name, host_url, e.new_id,
         });
     }
@@ -701,11 +699,10 @@ pub fn formatJsonOutput(
         }
     }.lessThan);
 
-    const w = out.writer(allocator);
-    try w.writeByte('{');
+    try out.append(allocator, '{');
     for (entries.items, 0..) |e, i| {
-        if (i > 0) try w.writeByte(',');
-        try std.fmt.format(w, "\"{d}\":{d}", .{ e.original_id, e.new_id });
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(allocator, "\"{d}\":{d}", .{ e.original_id, e.new_id });
     }
     try out.appendSlice(allocator, "}\n");
 
@@ -1340,6 +1337,12 @@ pub const DependencyWalker = struct {
 
 /// Find the value of a setting by exact key name, or null if not present.
 /// Settings are stored as a flat ArrayList(SettingPair); lookup is linear.
+///
+/// Parameters:
+///   - settings: the job's setting pairs to search.
+///   - key: exact setting name to look up.
+///
+/// Returns: the setting value slice, or null when the key is absent.
 pub fn findSettingValue(settings: []const SettingPair, key: []const u8) ?[]const u8 {
     for (settings) |pair| {
         if (std.mem.eql(u8, pair.key, key)) return pair.value;
@@ -1373,6 +1376,15 @@ pub const RepoCheckResult = struct {
 ///
 /// This function is I/O-free — it only inspects settings data.
 /// The caller (executable layer) performs the actual HTTP checks.
+///
+/// Parameters:
+///   - allocator: owns the collected URL and warning strings.
+///   - settings: the job's setting pairs to inspect.
+///
+/// Returns: a `RepoCheckResult` with the URLs to check, placeholder
+///   warnings, and the skip flag.
+///
+/// Errors: `error.OutOfMemory` from collecting URLs or warnings.
 pub fn collectRepoUrls(
     allocator: std.mem.Allocator,
     settings: []const SettingPair,
@@ -2156,37 +2168,37 @@ fn makeTestJobObj(
     parent_chained: []const i64,
     child_parallel: []const i64,
 ) !std.json.ObjectMap {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
 
     // "name" field
-    try obj.put("name", .{ .string = name });
+    try obj.put(allocator, "name", .{ .string = name });
 
     // "settings" object (minimal)
-    var settings_obj = std.json.ObjectMap.init(allocator);
-    try settings_obj.put("TEST", .{ .string = name });
-    try obj.put("settings", .{ .object = settings_obj });
+    var settings_obj: std.json.ObjectMap = .empty;
+    try settings_obj.put(allocator, "TEST", .{ .string = name });
+    try obj.put(allocator, "settings", .{ .object = settings_obj });
 
     // "parents" object
-    var parents_obj = std.json.ObjectMap.init(allocator);
+    var parents_obj: std.json.ObjectMap = .empty;
     var chained_arr = std.json.Array.init(allocator);
     for (parent_chained) |id| {
         try chained_arr.append(.{ .integer = id });
     }
-    try parents_obj.put("Chained", .{ .array = chained_arr });
-    try parents_obj.put("Directly chained", .{ .array = std.json.Array.init(allocator) });
-    try parents_obj.put("Parallel", .{ .array = std.json.Array.init(allocator) });
-    try obj.put("parents", .{ .object = parents_obj });
+    try parents_obj.put(allocator, "Chained", .{ .array = chained_arr });
+    try parents_obj.put(allocator, "Directly chained", .{ .array = std.json.Array.init(allocator) });
+    try parents_obj.put(allocator, "Parallel", .{ .array = std.json.Array.init(allocator) });
+    try obj.put(allocator, "parents", .{ .object = parents_obj });
 
     // "children" object
-    var children_obj = std.json.ObjectMap.init(allocator);
+    var children_obj: std.json.ObjectMap = .empty;
     var child_par_arr = std.json.Array.init(allocator);
     for (child_parallel) |id| {
         try child_par_arr.append(.{ .integer = id });
     }
-    try children_obj.put("Chained", .{ .array = std.json.Array.init(allocator) });
-    try children_obj.put("Directly chained", .{ .array = std.json.Array.init(allocator) });
-    try children_obj.put("Parallel", .{ .array = child_par_arr });
-    try obj.put("children", .{ .object = children_obj });
+    try children_obj.put(allocator, "Chained", .{ .array = std.json.Array.init(allocator) });
+    try children_obj.put(allocator, "Directly chained", .{ .array = std.json.Array.init(allocator) });
+    try children_obj.put(allocator, "Parallel", .{ .array = child_par_arr });
+    try obj.put(allocator, "children", .{ .object = children_obj });
 
     return obj;
 }
@@ -2301,27 +2313,27 @@ test "DependencyWalker: skip_chained_deps skips chained but allows parallel pare
     const item = walker.next().?;
 
     // Build a job with chained parent 20 and parallel parent 30
-    var obj = std.json.ObjectMap.init(a);
-    try obj.put("name", .{ .string = "job10" });
-    var settings_obj = std.json.ObjectMap.init(a);
-    try settings_obj.put("TEST", .{ .string = "job10" });
-    try obj.put("settings", .{ .object = settings_obj });
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "name", .{ .string = "job10" });
+    var settings_obj: std.json.ObjectMap = .empty;
+    try settings_obj.put(a, "TEST", .{ .string = "job10" });
+    try obj.put(a, "settings", .{ .object = settings_obj });
 
-    var parents_obj = std.json.ObjectMap.init(a);
+    var parents_obj: std.json.ObjectMap = .empty;
     var chained_arr = std.json.Array.init(a);
     try chained_arr.append(.{ .integer = 20 });
-    try parents_obj.put("Chained", .{ .array = chained_arr });
-    try parents_obj.put("Directly chained", .{ .array = std.json.Array.init(a) });
+    try parents_obj.put(a, "Chained", .{ .array = chained_arr });
+    try parents_obj.put(a, "Directly chained", .{ .array = std.json.Array.init(a) });
     var parallel_arr = std.json.Array.init(a);
     try parallel_arr.append(.{ .integer = 30 });
-    try parents_obj.put("Parallel", .{ .array = parallel_arr });
-    try obj.put("parents", .{ .object = parents_obj });
+    try parents_obj.put(a, "Parallel", .{ .array = parallel_arr });
+    try obj.put(a, "parents", .{ .object = parents_obj });
 
-    var children_obj = std.json.ObjectMap.init(a);
-    try children_obj.put("Chained", .{ .array = std.json.Array.init(a) });
-    try children_obj.put("Directly chained", .{ .array = std.json.Array.init(a) });
-    try children_obj.put("Parallel", .{ .array = std.json.Array.init(a) });
-    try obj.put("children", .{ .object = children_obj });
+    var children_obj: std.json.ObjectMap = .empty;
+    try children_obj.put(a, "Chained", .{ .array = std.json.Array.init(a) });
+    try children_obj.put(a, "Directly chained", .{ .array = std.json.Array.init(a) });
+    try children_obj.put(a, "Parallel", .{ .array = std.json.Array.init(a) });
+    try obj.put(a, "children", .{ .object = children_obj });
 
     try walker.feed(a, item, obj);
 
@@ -2437,23 +2449,23 @@ test "DependencyWalker: clone_children enables chained child traversal" {
     // Origin has chained child 5 (via "Chained" in children)
     const item1 = walker.next().?;
 
-    var obj = std.json.ObjectMap.init(a);
-    try obj.put("name", .{ .string = "job1" });
-    var settings_obj = std.json.ObjectMap.init(a);
-    try settings_obj.put("TEST", .{ .string = "job1" });
-    try obj.put("settings", .{ .object = settings_obj });
-    var parents_obj = std.json.ObjectMap.init(a);
-    try parents_obj.put("Chained", .{ .array = std.json.Array.init(a) });
-    try parents_obj.put("Directly chained", .{ .array = std.json.Array.init(a) });
-    try parents_obj.put("Parallel", .{ .array = std.json.Array.init(a) });
-    try obj.put("parents", .{ .object = parents_obj });
-    var children_obj = std.json.ObjectMap.init(a);
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "name", .{ .string = "job1" });
+    var settings_obj: std.json.ObjectMap = .empty;
+    try settings_obj.put(a, "TEST", .{ .string = "job1" });
+    try obj.put(a, "settings", .{ .object = settings_obj });
+    var parents_obj: std.json.ObjectMap = .empty;
+    try parents_obj.put(a, "Chained", .{ .array = std.json.Array.init(a) });
+    try parents_obj.put(a, "Directly chained", .{ .array = std.json.Array.init(a) });
+    try parents_obj.put(a, "Parallel", .{ .array = std.json.Array.init(a) });
+    try obj.put(a, "parents", .{ .object = parents_obj });
+    var children_obj: std.json.ObjectMap = .empty;
     var chained_arr = std.json.Array.init(a);
     try chained_arr.append(.{ .integer = 5 });
-    try children_obj.put("Chained", .{ .array = chained_arr });
-    try children_obj.put("Directly chained", .{ .array = std.json.Array.init(a) });
-    try children_obj.put("Parallel", .{ .array = std.json.Array.init(a) });
-    try obj.put("children", .{ .object = children_obj });
+    try children_obj.put(a, "Chained", .{ .array = chained_arr });
+    try children_obj.put(a, "Directly chained", .{ .array = std.json.Array.init(a) });
+    try children_obj.put(a, "Parallel", .{ .array = std.json.Array.init(a) });
+    try obj.put(a, "children", .{ .object = children_obj });
 
     try walker.feed(a, item1, obj);
 

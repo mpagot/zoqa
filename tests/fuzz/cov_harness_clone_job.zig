@@ -2,16 +2,14 @@ const std = @import("std");
 const cov_runner = @import("cov_runner.zig");
 const fuzz_clone_job = @import("fuzz_clone_job.zig");
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-    try cov_runner.run(allocator, args, init, runSeed);
+pub fn main(process_init: std.process.Init) !void {
+    const allocator = process_init.arena.allocator();
+    const args = try process_init.minimal.args.toSlice(allocator);
+    try cov_runner.run(process_init.io, allocator, args, init, runSeed);
 }
 
 // Called once before the first seed, mirroring AFL++ persistent mode.
-// Currently a no-op for this target; keeping the call unconditional means
-// coverage tracks the fuzzer if state initialization is added later.
+// Creates the process-lifetime Io instance the download simulation uses.
 fn init() void {
     fuzz_clone_job.zig_fuzz_init();
 }

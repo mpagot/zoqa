@@ -2,11 +2,10 @@ const std = @import("std");
 const cov_runner = @import("cov_runner.zig");
 const fuzz_config = @import("fuzz_config.zig");
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-    try cov_runner.run(allocator, args, init, runSeed);
+pub fn main(process_init: std.process.Init) !void {
+    const allocator = process_init.arena.allocator();
+    const args = try process_init.minimal.args.toSlice(allocator);
+    try cov_runner.run(process_init.io, allocator, args, init, runSeed);
 }
 
 // Called once before the first seed, mirroring AFL++ persistent mode.

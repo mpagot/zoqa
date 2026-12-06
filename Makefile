@@ -95,7 +95,8 @@ zig-test: zig-test-discovery
 # Verify every `test` block declared in src/*.zig is actually executed by the
 # runner. Catches Zig's lazy-analysis silently dropping test blocks in files
 # that are imported but never fully analyzed (issue #10018). Runs `zig build
-# test` internally as part of the check.
+# test -Dtest_force_run=true` internally, so cached test runs re-execute and
+# report their counts while compile steps stay cached.
 # Manually:  ./tools/check_test_count.sh .
 zig-test-discovery:
 	./tools/check_test_count.sh .

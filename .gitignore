@@ -1,6 +1,7 @@
 zig-cache/
 zig-out/
 .zig-cache/
+zig-pkg/
 
 # Local AFL++ installation
 vendor/aflplusplus/

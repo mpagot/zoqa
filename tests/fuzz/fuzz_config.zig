@@ -1,5 +1,5 @@
 // Fuzz harness for the INI config parser and host resolver
-// (src/config.zig: findCredentialsWith → parseIni, resolveHost).
+// (src/config.zig: findCredentials → parseIni, resolveHost).
 //
 // ---------------------------------------------------------------------------
 // Corpus format
@@ -18,8 +18,8 @@
 //   remaining bytes: hostname string passed to resolveHost as host_arg
 //
 // Section 2: INI content exercised through the full findCredentials path.
-//   A custom in-memory ReadFileFn returns the INI content directly,
-//   avoiding filesystem I/O in the AFL++ persistent-mode hot loop.
+//   An in-memory filesystem serves the INI content for every search path,
+//   avoiding real filesystem I/O in the AFL++ persistent-mode hot loop.
 //
 // If no "---" separator is found, the entire input is used as INI content
 // with an empty hostname (exercises the null host_arg / localhost-default branch).
@@ -40,27 +40,33 @@
 //   7. host_arg = null       → "http://localhost"
 //
 const std = @import("std");
-const config = @import("zoqa").config;
+const zoqa = @import("zoqa");
+const config = zoqa.config;
 
 // ---------------------------------------------------------------------------
-// In-memory ReadFileFn for findCredentialsWith
+// In-memory filesystem for findCredentials
 // ---------------------------------------------------------------------------
 //
-// The fuzz input's INI content is stored in a global slice (set per
-// iteration in zig_fuzz_test). The readFile function returns a copy
-// of it for any path, simulating a filesystem where every config file
-// has the same fuzzed content. This exercises the parseIni code path
-// at full speed without disk I/O.
+// Every search path findCredentials probes is pre-populated with the fuzz
+// input's INI content (replaced each iteration), simulating a filesystem
+// where every config file has the same fuzzed content. This exercises the
+// parseIni code path at full speed without disk I/O.
 
-var fuzz_ini_content: []const u8 = "";
+/// All paths findCredentials may read, given the dirs passed below.
+const config_paths = [_][]const u8{
+    "/fuzz/config/client.conf", // OPENQA_CONFIG dir
+    "/fuzz/home/.config/openqa/client.conf", // HOME dir
+    "/etc/openqa/client.conf",
+    "/usr/etc/openqa/client.conf",
+};
 
-fn readFileFromFuzzInput(allocator: std.mem.Allocator, _: []const u8) anyerror![]u8 {
-    const copy = try allocator.alloc(u8, fuzz_ini_content.len);
-    @memcpy(copy, fuzz_ini_content);
-    return copy;
+/// Process-lifetime memory FS (created in zig_fuzz_init, never deinit'd -
+/// matching AFL++ persistent mode where the worker never exits cleanly).
+var mfs: zoqa.fs_utils.MemoryFs = undefined;
+
+pub export fn zig_fuzz_init() void {
+    mfs = zoqa.fs_utils.MemoryFs.init(std.heap.page_allocator);
 }
-
-pub export fn zig_fuzz_init() void {}
 
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     const input = buf[0..@intCast(len)];
@@ -91,25 +97,29 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     } else |_| {}
 
     // ---------------------------------------------------------------------------
-    // Target 2: findCredentialsWith - exercises the full credential lookup
-    //           pipeline: path construction → file reading (mocked) → parseIni
-    //           → section matching → key/value extraction → Credentials.
+    // Target 2: findCredentials - exercises the full credential lookup
+    //           pipeline: path construction → file reading (memory FS) →
+    //           parseIni → section matching → key/value extraction →
+    //           Credentials.
     //
-    // Uses an in-memory ReadFileFn that returns the fuzz INI content for any
-    // path, keeping the persistent-mode loop free of filesystem I/O.
+    // Serves the fuzz INI content from every search path, keeping the
+    // persistent-mode loop free of real filesystem I/O.
     //
     // When host_arg is null, use "localhost" as the lookup hostname so the
     // section-matching logic is still exercised.
     // ---------------------------------------------------------------------------
     const lookup_host = host_arg orelse "localhost";
-    fuzz_ini_content = ini_content;
+    for (config_paths) |path| {
+        mfs.delete(path);
+        mfs.putFile(path, ini_content) catch return;
+    }
 
-    if (config.findCredentialsWith(
+    if (config.findCredentials(
+        &mfs,
         allocator,
         lookup_host,
         "/fuzz/config", // non-null so the OPENQA_CONFIG search path is exercised
         "/fuzz/home", // non-null so the HOME search path is exercised
-        readFileFromFuzzInput,
     )) |creds_opt| {
         if (creds_opt) |creds| {
             creds.deinit();

@@ -8,9 +8,9 @@
 //
 // Plain text, one argument per line. Empty lines are ignored.
 //
-// The special --param-file code path requires a temp file on disk whose
-// contents are provided inline in the corpus using a content block. The block
-// MUST appear immediately after the KEY=IGNORED line that follows --param-file:
+// The special --param-file code path reads a file whose contents are provided
+// inline in the corpus using a content block. The block MUST appear immediately
+// after the KEY=IGNORED line that follows --param-file:
 //
 //   zoqa
 //   --param-file
@@ -21,9 +21,9 @@
 //   api
 //   isos
 //
-// The harness extracts the content between the two markers, writes it to a
-// per-process temp file, and rewrites the KEY=IGNORED token to
-// KEY=/tmp/openqa_fuzz_param_<pid> before calling parseArgs.
+// The harness extracts the content between the two markers, stores it in an
+// in-memory filesystem at a fixed path, and rewrites the KEY=IGNORED token to
+// KEY=<that path> before calling parseArgs. No real file is ever touched.
 //
 // Similarly, --data-file content can be provided inline:
 //
@@ -50,15 +50,16 @@
 // Both blocks are optional - their absence is handled gracefully.
 //
 // ---------------------------------------------------------------------------
-// Temp-file lifecycle
+// Param-file storage
 // ---------------------------------------------------------------------------
 //
-// The temp file is created once in zig_fuzz_init (called once per AFL++ worker
-// process) and is never deleted - it persists for the process lifetime.
-// Each zig_fuzz_test iteration truncate-overwrites it with the new content.
-// This avoids per-iteration create/delete overhead on the tmpfs ramdisk.
+// The in-memory filesystem is created once in zig_fuzz_init (called once per
+// AFL++ worker process) and lives for the process lifetime. Each
+// zig_fuzz_test iteration replaces the param file's content under a fixed
+// path. Keeping the read off-disk makes the harness hermetic and removes the
+// per-iteration open/truncate/write syscalls the old temp file needed.
 //
-// Path: /tmp/openqa_fuzz_param_<pid>
+// Path: /fuzz/param
 //
 // ---------------------------------------------------------------------------
 // Marker lines (excluded from argv)
@@ -81,25 +82,20 @@ const zoqa = @import("zoqa");
 // Module-level state (written once by zig_fuzz_init, read every iteration)
 // ---------------------------------------------------------------------------
 
-/// Null-terminated path buffer: "/tmp/openqa_fuzz_param_<pid>\x00...".
-/// Written once by zig_fuzz_init; never modified after that.
-var tmp_param_path_buf: [64]u8 = undefined;
+/// Fixed key under which the inline param-file content is stored.
+const param_path = "/fuzz/param";
 
-/// Slice into tmp_param_path_buf (excludes the null terminator).
-var tmp_param_path: []const u8 = &.{};
+/// In-memory filesystem backing the --param-file read in buildRequest.
+/// Written once by zig_fuzz_init; never deinit'd (process-lifetime state,
+/// matching AFL++ persistent mode where the worker never exits cleanly).
+var mfs: zoqa.fs_utils.MemoryFs = undefined;
 
 // ---------------------------------------------------------------------------
 // zig_fuzz_init - called once per AFL++ worker process
 // ---------------------------------------------------------------------------
 
 pub export fn zig_fuzz_init() void {
-    const pid = std.os.linux.getpid();
-    const written = std.fmt.bufPrint(&tmp_param_path_buf, "/tmp/openqa_fuzz_param_{d}", .{pid}) catch return;
-    tmp_param_path = written;
-
-    // Pre-create the file so each iteration can open-and-truncate cheaply.
-    const file = std.fs.createFileAbsolute(tmp_param_path, .{ .truncate = true }) catch return;
-    file.close();
+    mfs = zoqa.fs_utils.MemoryFs.init(std.heap.page_allocator);
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +138,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], FILE_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            file_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            file_content = std.mem.trimEnd(u8, raw_content, "\n\r");
             has_file_block = true;
         }
     }
@@ -158,7 +154,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], DATA_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            data_file_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            data_file_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
@@ -173,7 +169,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], LINK_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            link_header_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            link_header_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
@@ -188,24 +184,22 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (std.mem.indexOf(u8, input[content_begin..], JSON_END)) |end_rel| {
             const end_pos = content_begin + end_rel;
             const raw_content = input[content_begin..end_pos];
-            json_content = std.mem.trimRight(u8, raw_content, "\n\r");
+            json_content = std.mem.trimEnd(u8, raw_content, "\n\r");
         }
     }
 
-    // Write param-file content to the temp file (truncate-overwrite).
-    if (has_file_block and tmp_param_path.len > 0) {
-        if (std.fs.openFileAbsolute(tmp_param_path, .{ .mode = .write_only })) |f| {
-            defer f.close();
-            _ = f.setEndPos(0) catch {};
-            _ = f.writeAll(file_content) catch {};
-        } else |_| {}
+    // Store the param-file content in the memory FS (replace any previous
+    // iteration's content under the same key).
+    if (has_file_block) {
+        mfs.delete(param_path);
+        mfs.putFile(param_path, file_content) catch return;
     }
 
     // ------------------------------------------------------------------
     // Pass 2: split on newlines → build raw token list.
     // Skip all marker lines; track --param-file token for path rewriting.
     // ------------------------------------------------------------------
-    var argv: std.ArrayList([]const u8) = .{};
+    var argv: std.ArrayList([]const u8) = .empty;
 
     var prev_was_param_file = false;
     var in_file_block = false;
@@ -259,8 +253,8 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
         if (in_json_block) continue;
 
         // Rewrite the KEY=IGNORED token that follows --param-file into
-        // KEY=/tmp/openqa_fuzz_param_<pid> so parseArgs sees a real path.
-        if (prev_was_param_file and has_file_block and tmp_param_path.len > 0) {
+        // KEY=<memory-fs path> so parseArgs sees a resolvable path.
+        if (prev_was_param_file and has_file_block) {
             prev_was_param_file = false;
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
                 argv.append(allocator, line) catch return;
@@ -270,7 +264,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
             const rewritten = std.fmt.allocPrint(
                 allocator,
                 "{s}={s}",
-                .{ key_part, tmp_param_path },
+                .{ key_part, param_path },
             ) catch return;
             argv.append(allocator, rewritten) catch return;
             continue;
@@ -290,7 +284,7 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
             defer p.param_files.deinit(allocator);
             defer p.kv_params.deinit(allocator);
 
-            var req_cfg = main_mod.buildRequest(allocator, p, data_file_content) catch null;
+            var req_cfg = main_mod.buildRequest(&mfs, allocator, p, data_file_content) catch null;
             if (req_cfg) |*r| r.deinit();
         }
     }
