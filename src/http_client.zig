@@ -3891,6 +3891,7 @@ test "executeStream: retry_after_s is captured before Head.invalidateStrings()" 
 
     var mock: RetryAfterMockClient = .{};
     const req = Request{
+        .io = std.testing.io,
         .allocator = allocator,
         .method = .GET,
         .url = "http://localhost/tests/1/asset/hdd/disk.qcow2",
