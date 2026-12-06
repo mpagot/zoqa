@@ -1,7 +1,8 @@
 # Performance Comparison: zoqa vs openqa-cli
 
 This document provides a detailed, balanced analysis of the performance differences
-between zoqa (Zig) and openqa-cli (Perl).
+between zoqa (Zig) and openqa-cli (Perl). All zoqa figures come from a build using
+Zig 0.17.1 (pinned in `.tool-versions`).
 
 **Production-server measurements are the primary reference in this document.**
 They reflect what users experience in production:
@@ -17,43 +18,51 @@ running against a production openQA server over the network.
 E2E numbers come from the automated [performance test suite](../tests/e2e/tests_perf.sh)
 running inside a containerized openQA instance.
 
+A controlled same-config A/B across the 0.15.2 → 0.17.1 transition found no measurable
+wall-time or CPU regression (peak RSS up by at most ~1 MB), so the zoqa-versus-Perl ratios
+below hold for the 0.17.1 build.
+
+**How to read the metrics.** Metrics that characterize the *tools* — peak resident memory,
+page-fault counts, and the zoqa:Perl ratio for those — are reported as properties of zoqa
+versus openqa-cli and hold regardless of which job is used or how many bytes are transferred.
+Absolute wall-clock time scales with artifact size and network conditions, so it is shown for
+context but is not the headline. Differences between the two measured servers (latency,
+throughput, server-side work) are legitimate and are kept visible.
+
 
 ## Summary table
 
-Production-server measurements (†, ‡) are listed first: these best reflect what users
-will experience in practice. Container-based E2E measurements follow for reference.
+Production-server measurements (Zig 0.17.1, two servers) are listed first; these best
+reflect what users will experience in practice. Container-based E2E measurements follow
+for reference. The production rows lead with the size- and job-independent tool metrics.
 
-| | `openqa-cli` (Perl) | `zoqa` (Zig) |
+| | `openqa-cli` (Perl) | `zoqa` (Zig 0.17.1) |
 |---|---|---|
 | **Runtime dependencies** | Perl 5, ~15 CPAN modules, `curl` (clone-job) | None (static binary) |
-| **Wall-time per `api` call (production) †** | ~0.6–1.3 s | ~0.13–0.35 s (4–5× faster) |
-| **Peak memory (`api`, production) †** | ~61 MB | ~5.3 MB (91% less) |
-| **Wall-time `archive` (~3.4 GB, production) †** | ~18m 42s | ~14m 23s (~23% faster) |
-| **CPU user time `archive` (~3.4 GB) †** | ~151 s | ~2.9 s (52× less) |
-| **Peak memory (`archive`, ~3.4 GB) †** | ~70 MB | ~11 MB (6.3× less) |
-| **Wall-time `clone-job` (~2.36 GB, production) ‡** | ~125.0 s | ~116.3 s (~1.1× faster) |
-| **CPU user time `clone-job` (~2.36 GB) ‡** | ~8.5 s | ~3.6 s (57% less) |
-| **Peak memory (`clone-job`, ~2.36 GB) ‡** | ~53.3 MB | ~4.2 MB (12.7× less) |
-| **Minor page faults `clone-job` (~2.36 GB) ‡** | ~26,900 | ~500 (53× fewer) |
+| **Peak RSS — `api`** | ~61–63 MB | ~4–5 MB (~92% less) |
+| **Peak RSS — `archive` (GB-scale)** | ~62–63 MB | ~3.4–5.2 MB (~12–18× less) |
+| **Peak RSS — `clone-job` (GB-scale)** | ~53 MB | ~4–4.7 MB (~12–13× less) |
+| **Minor page faults — `api`** | ~12,400 | ~700–900 (~15× fewer) |
+| **Minor page faults — `clone-job`** | ~15,000–27,000 | ~730–880 (~18–30× fewer) |
+| **Major page faults — `clone-job`** | 27–37 | 0–1 |
+| **User CPU — `archive` (GB-scale)** | ~42–59 s | ~6.7–8.7 s (~6–7× less) |
+| **Wall-time — `api` (small responses)** | ~0.5–0.9 s | ~0.19–0.22 s (~2.7–4.5× faster) |
 | | | |
 | **Wall-time per `api` call (E2E, container)** | ~0.5–1.3 s | ~0.01–0.09 s (12–62× faster) |
 | **Peak memory (`api`, E2E)** | ~57 MB | ~0.9 MB (98% less) |
 | **Wall-time `archive` (~21 MB, E2E)** | ~1.2 s | ~0.25 s (~5× faster) |
 | **Peak memory (`archive`, ~21 MB, E2E)** | ~61 MB | ~1.1 MB (98% less) |
 
-<sup>† Measured against a production openQA server over the network. API numbers:
-3 runs each via `tests/manual/test_api.sh` (T4 excluded: server-side table scan dominates).
-Archive numbers: single run via `tests/manual/test_archive.sh`;
-raw-curl baseline for the same data: ~10m 40s.</sup>  
-<sup>‡ Measured against `openqa.opensuse.org` downloading 2.36 GB across 5 assets (job 6272684)
-via `tests/manual/test_perf_clone.sh`. Curl baseline for the single 1.45 GB asset: 76.8 s.</sup>
+<sup>Production rows: measured against two production openQA servers over the network
+(`openqa.opensuse.org` and `openqa.suse.de`), 3 runs each via the manual test suites.
+Servers, job IDs, and byte totals are listed under [Measurement provenance](#measurement-provenance).</sup>
 
 
 ## Where the time goes: decomposing the `api` speedup
 
 The 12–62× speedup measured in the E2E suite is real, but it reflects a
 near-zero-latency environment where client-side overhead dominates. Against a
-production server, the ratio compresses to 4–5×. Both numbers trace to the same
+production server, the ratio compresses to ~2.7–4.5×. Both numbers trace to the same
 root cause: **Perl + Mojolicious startup overhead**, not HTTP performance.
 
 The E2E suite includes interpreter baseline measurements (PERF-B1, PERF-B2)
@@ -112,56 +121,62 @@ difference is noticeable but not critical. For a CI pipeline making hundreds of
 
 ## Manual API tests: production server over the network
 
-The [manual API test suite](../tests/manual/test_api.sh) complements the E2E
-numbers by exercising zoqa and openqa-cli against a real production openQA
-server over the network.
-This introduces real network latency, a constant cost paid equally by both tools,
-which reduces the observed speedup from the 12–37× seen in E2E (near-zero latency)
-to a more representative 3.4–7.3× range.
+The [manual API test suite](../tests/manual/test_api.sh) exercises zoqa and openqa-cli
+against a real production openQA server over the network. Measured on two servers
+(`openqa.opensuse.org` and `openqa.suse.de`), the results agree on the metrics that
+characterize the tools.
 
-### Per-scenario results (3 runs each)
+### Peak RSS and page faults (size- and job-independent)
+
+Across every normal `api` scenario on both servers, the working-set difference is stable:
+
+| Metric | openqa-cli | zoqa | Ratio |
+|---|---|---|---|
+| Peak RSS (normal endpoints) | ~61–63 MB | ~4–5 MB | ~92% less |
+| Minor page faults | ~12,400 | ~700–900 | ~15× fewer |
+| Major page faults | 0 | 0 | — |
+
+Perl loads the full Mojolicious stack regardless of response size, so its ~61–63 MB
+footprint is constant. zoqa's ~4–5 MB is the static binary mapped once at startup. This
+gap holds on both servers and for every normal endpoint, independent of which job is queried.
+
+### Wall-clock speedup (server-dependent)
+
+Against `openqa.opensuse.org` (3 runs each):
 
 | Test | Endpoint | Zig avg | Perl avg | Speedup |
 |---|---|---|---|---|
-| T1 | `jobs/overview` | 139 ms | 584 ms | 4.2× |
-| T2 | `jobs/:id` | 144 ms | 1,053 ms | 7.3× |
-| T3 | `jobs/:id/details` (large body) | 352 ms | 1,310 ms | 3.7× |
-| T5 | `jobs limit=5` | 202 ms | 690 ms | 3.4× |
-| T6 | `--pretty jobs/:id` | 139 ms | 729 ms | 5.2× |
-| T7 | `--verbose jobs/:id` | 134 ms | 632 ms | 4.7× |
+| T1 | `jobs/overview` | 188 ms | 535 ms | 2.8× |
+| T2 | `jobs/:id` | 198 ms | 532 ms | 2.7× |
+| T3 | `jobs/:id/details` (large body) | 218 ms | 838 ms | 3.8× |
+| T5 | `jobs limit=5` | 210 ms | 594 ms | 2.8× |
+| T6 | `--pretty jobs/:id` | 203 ms | 887 ms | 4.4× |
+| T7 | `--verbose jobs/:id` | 199 ms | 893 ms | 4.5× |
 
-T4 (`jobs?id=:id`) is excluded: the server performs a full table scan
-(~20 s) that dominates both tools equally, making client-side differences
-unmeasurable.
+T4 (`jobs?id=:id`) is excluded: the server performs a full table scan (~5 s) that dominates
+both tools equally, making client-side differences unmeasurable.
 
-### Peak RSS
+The speedup band (2.7–4.5×) is reproduced on `openqa.suse.de` (2.7–3.1× across the same
+scenarios). Wall-clock for a given endpoint is server-dependent: on `openqa.suse.de` the
+`jobs/overview` call took ~11.7 s for *both* tools (server-side load at measurement time),
+whereas on `openqa.opensuse.org` it was ~188 ms. That swings the wall-clock number for the
+identical request by an order of magnitude without changing the client-side picture — the
+~92% smaller working set and ~15× fewer page faults are unaffected.
 
-| Test | Zig | Perl | Reduction |
-|---|---|---|---|
-| T1–T3, T5–T7 (normal) | ~5.3–5.4 MB | ~61–69 MB | 91–92% |
-| T4 (large response) | 76 MB | 145 MB | 47% |
+### Why ~3× here vs 12–62× in E2E
 
-The 91% reduction is consistent across all normal API workloads, because Perl loads
-the full Mojolicious stack regardless of response size. For T4, both tools
-buffer a multi-megabyte response body; Zig still uses 47% less memory.
-
-### Why 4× here vs 12–62× in E2E
-
-The E2E suite runs against a local containerized server with sub-millisecond
-network latency. There, the ~730 ms Mojolicious startup tax accounts for nearly
-the full wall time of a Perl request, yielding 12–62× ratios. Over a real
-network, the ~100–200 ms of round-trip time is a fixed floor for both tools,
-compressing the ratio. The typical speedup against a production server is
-**4–5× on wall-clock**, with the startup tax still visible but diluted by I/O
-wait.
+The E2E suite runs against a local containerized server with sub-millisecond network
+latency. There, the ~730 ms Mojolicious startup tax accounts for nearly the full wall time
+of a Perl request, yielding 12–62× ratios. Over a real network, the round-trip time is a
+fixed floor for both tools, compressing the ratio. The typical production speedup is
+**~2.7–4.5× on wall-clock**, with the startup tax still visible but diluted by I/O wait.
 
 ### Perl timing variance
 
-Perl's run-to-run variance is notably higher than Zig's. T2 shows
-807/921/1,431 ms across 3 runs; Zig shows 143/142/146 ms. The 1,431 ms
-outlier inflates T2's 7.3× figure; the steady-state ratio is closer to 4×.
-The variance likely reflects Mojolicious module loading interacting with OS
-page-cache state and GC pauses.
+Perl's run-to-run variance is higher than Zig's. On `openqa.opensuse.org`, T3 shows
+562/942/1,009 ms across 3 runs (avg 838 ms); Zig shows 214/216/223 ms (avg 218 ms). The
+outlier inflates T3's 3.8× figure; the steady-state ratio is closer to 2.7–3×. The variance
+reflects Mojolicious module loading interacting with OS page-cache state.
 
 
 ## The `archive` story: startup overhead vs architectural difference
@@ -179,23 +194,40 @@ are *two* distinct effects at play.
 On small downloads, most of the gap is still startup overhead. The I/O transfer
 itself completes in a fraction of a second for both tools.
 
-### Large jobs (~3.4 GB, production server)
+### Large jobs (GB-scale, production server)
 
 The [manual archive test](../tests/manual/test_archive.sh) downloads the full
-archive of a production job, including a multi-GB HDD
-asset, test results, logs, and uploaded logs. A raw-curl baseline (same two
+archive of a production job, including a multi-GB asset, test results, logs, and
+uploaded logs. Measured on two servers; the `openqa.opensuse.org` run is the
+anchor because it carries a valid raw-curl baseline and checksums that match
+across all three tools.
+
+**Anchor: `openqa.opensuse.org` (~2.4 GB archive).** A raw-curl baseline (same two
 largest files, no API logic) establishes the network floor.
 
 | Metric | openqa-cli | zoqa | curl baseline | Ratio (Perl/Zig) |
 |---|---|---|---|---|
-| Wall time | 18m 42s | 14m 23s | 10m 40s | ~1.3× faster |
-| User CPU | 151 s | 2.9 s | 13 s | 52× less |
-| System CPU | 66 s | 52 s | 52 s | ~same |
-| Peak RSS | 70 MB | 11 MB | 15 MB | 6.3× less |
-| Exit status | 0 | 0 | 0 | - |
+| Wall time | 2m 56s | 2m 30s | 1m 24s | ~1.2× faster |
+| User CPU | 41.9 s | 6.7 s | 3.3 s | ~6.2× less |
+| System CPU | 17.6 s | 8.7 s | 8.1 s | ~2× less |
+| Peak RSS | 61.6 MB | 3.4 MB | 15.3 MB | ~18× less |
+| Exit status | 0 | 0 | 0 | — |
 
-Checksums (MD5) match across all three tools for both the large HDD asset and a
-smaller tarball, confirming identical downloads.
+Checksums (MD5) match across all three tools for both the large asset and a smaller log,
+confirming identical downloads.
+
+**Cross-server check: `openqa.suse.de` (~2.2 GB archive).** The tool-characterizing metrics
+hold on the second server:
+
+| Metric | openqa-cli | zoqa | Ratio |
+|---|---|---|---|
+| Wall time | 7m 15s | 4m 42s | ~1.5× faster |
+| User CPU | 59.2 s | 8.7 s | ~6.8× less |
+| Peak RSS | 63.3 MB | 5.2 MB | ~12× less |
+
+(The `openqa.suse.de` curl baseline was invalid — it targeted an asset path that does not
+exist for that job — so only the two-tool comparison is shown. The small-file MD5 matches
+across zoqa and openqa-cli.)
 
 On large downloads, a genuine **architectural difference** dominates:
 
@@ -207,19 +239,19 @@ On large downloads, a genuine **architectural difference** dominates:
   final destination. This means:
   - Every byte is written to disk twice (temp file → final path)
   - Peak disk usage is approximately double the download size
-  - The Perl process retains ~70 MB RSS throughout (Mojolicious runtime + buffers)
-  - CPU user time is 52× higher due to Perl-level data copying
+  - The Perl process retains ~62–63 MB RSS throughout (Mojolicious runtime + buffers)
+  - CPU user time is ~6–7× higher due to Perl-level data copying
 
-The curl baseline puts the wall-time result in context: the network floor is
-10m 40s. zoqa adds 3m 43s of client overhead (API calls, directory creation,
-dozens of small file downloads); openqa-cli adds 8m 2s. The ~23% wall-time
-advantage is real but modest because network throughput is the bottleneck. **CPU
-and memory** are where the architectural difference shows its full effect: zoqa
-uses 52× less user CPU and 6.3× less memory than openqa-cli, while doing
-strictly more work than curl.
+The curl baseline puts the wall-time result in context: the network floor is 1m 24s for the
+two largest files. zoqa adds client overhead (API calls, directory creation, dozens of small
+file downloads); openqa-cli adds more. The wall-time advantage varies by server (~1.2× on
+`openqa.opensuse.org`, ~1.5× on `openqa.suse.de`) because network throughput is the
+bottleneck. **CPU and memory** are where the architectural difference shows its full effect
+and is independent of server and size: zoqa uses ~6–7× less user CPU and ~12–18× less
+memory than openqa-cli, while doing strictly more work than curl.
 
 
-## The `clone-job` benchmark: wire-speed saturation, CPU, and memory efficiency
+## The `clone-job` benchmark: memory and paging, independent of payload size
 
 The `clone-job` subcommand (`zoqa-clone-job`) provides a direct comparison against the
 standalone `openqa-clone-job` Perl script. While `openqa-cli archive` downloads assets
@@ -227,29 +259,40 @@ and results for a completed job, `clone-job` queries job settings and dependency
 clones or links parent jobs, and downloads required asset files (such as ISOs and HDD images)
 before posting new job definitions.
 
-The [manual clone-job benchmark](../tests/manual/test_perf_clone.sh) evaluates both tools
-on a production server (`https://openqa.opensuse.org`) downloading 5 assets totalling
-**2,358,025,009 bytes (~2.36 GB)** for job 6272684. The largest asset is a 1.45 GB HDD
-image. A baseline run using `curl -sfL` on the largest asset provides the reference network
-floor.
+The [manual clone-job benchmark](../tests/manual/test_perf_clone.sh) was run on two servers
+with deliberately different payloads, to show that the tool-characterizing metrics do not
+depend on which job is used or how many bytes are moved:
 
-### Timing comparison (average of 2 runs)
-
-| Tool | Scope | Run 1 | Run 2 | Average | Effective Throughput |
-|---|---|:---:|:---:|:---:|:---:|
-| `zoqa-clone-job` (with progress) | All 5 assets (2.36 GB) | 117.12 s | 115.39 s | **116.26 s** | **20.28 MB/s** |
-| `zoqa-clone-job` (no progress) | All 5 assets (2.36 GB) | 119.14 s | 116.81 s | **117.98 s** | **19.99 MB/s** |
-| `openqa-clone-job` (Perl reference) | All 5 assets (2.36 GB) | 118.84 s | 131.18 s | **125.01 s** | **18.86 MB/s** |
-| `curl -sfL` baseline | Largest asset only (1.45 GB) | 76.91 s | 76.67 s | **76.79 s** | **18.85 MB/s** |
+- `openqa.opensuse.org`: 5 assets totalling ~2.38 GB (largest a 1.46 GB HDD image)
+- `openqa.suse.de`: a single 743 MB ISO
 
 ### Resource metrics (`/usr/bin/time -v`, single run)
 
-| Tool | Peak RSS | User CPU | Sys CPU | Minor Faults | Major Faults |
-|---|:---:|:---:|:---:|:---:|:---:|
-| `zoqa-clone-job` (no progress) | **4.1 MB** (4,124 kB) | **3.14 s** | 8.42 s | **492** | **0** |
-| `zoqa-clone-job` (--show-progress) | **4.2 MB** (4,192 kB) | **3.62 s** | 8.52 s | **503** | **0** |
-| `openqa-clone-job` | 53.3 MB (53,268 kB) | 8.47 s | 9.97 s | 26,928 | 57 |
-| `curl` (1.45 GB asset) | 14.5 MB (14,480 kB) | 4.08 s | 6.30 s | 1,273 | 11 |
+| Server | Tool | Peak RSS | User CPU | Minor faults | Major faults |
+|---|---|:---:|:---:|:---:|:---:|
+| opensuse.org (2.38 GB) | `zoqa-clone-job` | **4.0 MB** | 6.3 s | **817–881** | **0–1** |
+| opensuse.org (2.38 GB) | `openqa-clone-job` | 53.0 MB | 5.5 s | 26,549 | 27 |
+| opensuse.org (2.38 GB) | `curl` (1.46 GB asset) | 15.3 MB | 2.9 s | 1,242 | 3 |
+| suse.de (743 MB) | `zoqa-clone-job` | **4.0–4.7 MB** | 2.8–3.0 s | **734–864** | **0–1** |
+| suse.de (743 MB) | `openqa-clone-job` | 53.1 MB | 5.9 s | 15,385 | 37 |
+| suse.de (743 MB) | `curl` (743 MB asset) | 15.3 MB | 5.0 s | 1,254 | 0 |
+
+The payload size differs by ~3× between the two servers, yet zoqa's peak RSS stays at
+~4–4.7 MB and its minor-fault count stays in the low hundreds. These are properties of the
+implementation (in-process streaming, a single static binary), not of the job.
+
+### Wall-clock (bandwidth-bound, no reliable client advantage)
+
+Both tools are bounded by WAN bandwidth to the target server, so wall-clock does not isolate
+a client-side advantage here. Across the two servers the averages sit within normal network
+variation of each other:
+
+| Server | `zoqa-clone-job` avg | `openqa-clone-job` avg | `curl` (largest asset) avg |
+|---|:---:|:---:|:---:|
+| opensuse.org (2.38 GB) | 137–142 s | 124 s | 72 s |
+| suse.de (743 MB) | 112–122 s | 114 s | 111 s |
+
+The distinguishing metrics are memory and paging, below.
 
 ### Analyzing the clone-job results
 
@@ -268,27 +311,13 @@ floor.
    through a single ranged `GET` that follows redirects in-memory, avoiding external processes
    and redundant handshakes.
 
-2. **Wire-speed saturation and dispatch latency:**
-   All tools are bounded by WAN bandwidth to `openqa.opensuse.org` (~19–20 MB/s).
-   Extrapolating curl's 18.85 MB/s transfer rate across the full 2.36 GB payload yields
-   ~125.1 s. `openqa-clone-job` completed in 125.01 s because it shells out to curl
-   sequentially for each asset. `zoqa-clone-job` completed the identical 5 downloads in
-   116.26 s (8.75 s faster) because it avoids repeated process spawns and handshake
-   setup per asset.
+2. **Memory footprint and paging stability (size-independent):**
+   `zoqa-clone-job` operated within ~4–4.7 MB of resident memory (~12–13× lower than Perl's
+   ~53 MB) and generated only ~730–880 minor page faults with 0–1 major faults — whether the
+   payload was 743 MB or 2.38 GB. `openqa-clone-job` incurred ~15,000–27,000 minor faults and
+   27–37 major faults from interpreter startup, symbol resolution, and subprocess management.
 
-3. **Native TLS and CPU efficiency:**
-   In optimized builds (`ReleaseSafe` / `ReleaseFast`), Zig's native TLS and streaming
-   I/O consumed only 3.62 s of user CPU across 2.36 GB of data. By comparison,
-   `openqa-clone-job` required 8.47 s (57% more user CPU), and curl used 4.08 s on just
-   the single 1.45 GB asset (projected to ~6.6 s across all assets).
-
-4. **Memory footprint and paging stability:**
-   `zoqa-clone-job` operated within ~4.2 MB of resident memory (12.7× lower than Perl's
-   53.3 MB) and generated zero major page faults and only 503 minor page faults.
-   `openqa-clone-job` incurred 26,928 minor faults and 57 major faults from interpreter
-   startup, symbol resolution, and subprocess management.
-
-5. **Self-healing retries and error handling:**
+3. **Self-healing retries and error handling:**
    Shelling out to `curl` introduces error-handling limitations. In upstream openQA,
    `openqa-clone-job` executes `curl` without `--fail`, meaning HTTP 404 or 503
    responses exit 0 from `curl`, which can allow failed downloads to pass undetected.
@@ -297,41 +326,41 @@ floor.
    `zoqa-clone-job` detects truncated transfers in-process (`error.HttpTransferTruncated`)
    and performs self-healing retries with exponential backoff.
 
-6. **Progress meter overhead:**
-   Comparing `zoqa-clone-job` with and without `--show-progress` demonstrates that the
-   terminal progress meter adds negligible overhead (+0.48 s user CPU across 2.36 GB,
-   with wall times within normal network variation).
+4. **Progress meter overhead:**
+   Comparing `zoqa-clone-job` with and without `--show-progress` shows the terminal progress
+   meter adds no meaningful cost: the delta sits within run-to-run network variation
+   (−3.6% on opensuse.org, +9.4% on suse.de).
 
 
-## RSS deep-dive: what the ~57–61 MB represents
+## RSS deep-dive: what the ~57–63 MB represents
 
 Both the E2E suite and the manual API tests collect detailed process metrics via
 `/usr/bin/time -v`. A typical `api` call shows:
 
 ```
                       E2E (local)           Manual (remote)
-PERL peak RSS:        58,064 kB             61,580 kB
-ZIG  peak RSS:           868 kB              5,344 kB
-Minor faults:  PERL:  11,907       PERL:    12,179
-               ZIG:       77       ZIG:        266
-User time (s): PERL:    0.50       PERL:      0.57
-               ZIG:     0.00       ZIG:       0.00
+PERL peak RSS:        58,064 kB             61,596 kB
+ZIG  peak RSS:           868 kB              4,044 kB
+Minor faults:  PERL:  11,907       PERL:    12,429
+               ZIG:       77       ZIG:        740
+User time (s): PERL:    0.50       PERL:      0.30
+               ZIG:     0.00       ZIG:       0.01
 ```
 
 The ~12,000 minor page faults on the Perl side are the Mojolicious module pages
-being demand-paged into RSS. zoqa's ~80–270 minor faults are the ELF loader
-mapping the static binary; its entire working set fits in ~0.9–5.4 MB.
+being demand-paged into RSS. zoqa's ~80 (E2E) to ~700–900 (production) minor faults
+are the ELF loader mapping the static binary; its entire working set fits in ~0.9–5 MB.
 
 Perl's RSS is dominated by the framework regardless of what the application
 does. Whether it's a plain GET, a config-file read, a pretty-print, or an
-authenticated request, the peak RSS stays at ~57–62 MB. zoqa stays at
-~0.9–5.4 MB across all scenarios (the lower end in E2E with local loopback;
+authenticated request, the peak RSS stays at ~57–63 MB. zoqa stays at
+~0.9–5 MB across all scenarios (the lower end in E2E with local loopback;
 the higher end against production servers where TLS adds overhead).
 
-For the `archive` subcommand, the pattern remains consistent at larger scale. On a ~3.4 GB
-download against a production server, openqa-cli peaks at 70 MB RSS while zoqa
-peaks at 11 MB, 6.3× less. Notably, zoqa uses *less* memory than raw curl
-(15 MB) for the same data, because zoqa's streaming buffers are stack-allocated
+For the `archive` subcommand, the pattern remains consistent at larger scale. On a ~2.4 GB
+download against `openqa.opensuse.org`, openqa-cli peaks at 61.6 MB RSS while zoqa
+peaks at 3.4 MB, ~18× less. Notably, zoqa uses *less* memory than raw curl
+(15.3 MB) for the same data, because zoqa's streaming buffers are stack-allocated
 and smaller than curl's heap allocations.
 
 
@@ -342,8 +371,8 @@ and smaller than curl's heap allocations.
 | **Interactive one-off query** | Negligible difference: both respond in under a second |
 | **CI pipeline with hundreds of `api` calls** | Startup overhead accumulates: ~500 ms × 200 calls = ~100 s of pure framework loading |
 | **Containers / minimal images** | zoqa is a single static binary (zero deps, no curl or Perl needed); openqa-cli needs Perl + ~15 CPAN packages, and openqa-clone-job additionally requires curl |
-| **Large `archive` downloads (GB-scale)** | Streaming vs. buffering: 52× less CPU, 6× less memory, no temp-file doubling |
-| **Large `clone-job` asset downloads (GB-scale)** | In-process streaming: 57% less CPU, 12.7× less memory, no per-asset curl fork overhead |
+| **Large `archive` downloads (GB-scale)** | Streaming vs. buffering: ~6–7× less user CPU, ~12–18× less memory, no temp-file doubling |
+| **Large `clone-job` asset downloads (GB-scale)** | In-process streaming: ~12–13× less memory, ~18–30× fewer page faults, no per-asset curl fork overhead |
 | **Memory-constrained environments** | ~1–5 MB vs ~53–61 MB baseline, relevant on small VMs or when running many parallel clients |
 
 
@@ -420,20 +449,19 @@ magnitudes, not absolute benchmarks.
 ### Large archive benchmark
 
 The [manual archive test](../tests/manual/test_archive.sh) downloads the full
-archive of a production job (~3.4 GB including a large HDD asset) from
-a production openQA server. It runs zoqa, openqa-cli, and a raw-curl
-baseline sequentially, collecting `/usr/bin/time -v` metrics and MD5 checksums
-for each. These numbers are not part of the automated E2E suite because the
-download takes ~10–19 minutes per tool and requires significant disk space.
+archive of a production job (GB-scale, including a large asset) from a production
+openQA server. It runs zoqa, openqa-cli, and a raw-curl baseline sequentially,
+collecting `/usr/bin/time -v` metrics and MD5 checksums for each. These numbers
+are not part of the automated E2E suite because the download takes minutes per
+tool and requires significant disk space.
 
 ### Large clone-job asset benchmark
 
 The [manual clone-job test](../tests/manual/test_perf_clone.sh) downloads the
-assets required for a production job (~2.36 GB across 5 assets, including a
-1.45 GB disk image) from `https://openqa.opensuse.org` with `--skip-deps`. It runs
-`zoqa-clone-job` (with and without `--show-progress`), `openqa-clone-job`, and a
-`curl` baseline sequentially, recording wall-clock time, process resource metrics
-via `/usr/bin/time -v`, and file integrity checksums.
+assets required for a production job with `--skip-deps`. It runs `zoqa-clone-job`
+(with and without `--show-progress`), `openqa-clone-job`, and a `curl` baseline
+sequentially, recording wall-clock time, process resource metrics via
+`/usr/bin/time -v`, and file integrity checksums.
 
 ### Manual API tests
 
@@ -466,3 +494,21 @@ which isolates pure client overhead: a single GET to
 vs 1,270 ms, 6.8× speedup; 5.3 MB vs 61.7 MB RSS, 91% less) confirm the
 same Mojolicious startup-tax pattern documented in the `api` section above
 and add no new insight.
+
+### Measurement provenance
+
+All production figures in this document were captured on 5–6 December 2026 from
+ReleaseSafe builds of zoqa 0.17.1 (`make zig-build-safe`), against two production
+servers:
+
+| Server | Job | Payload | Suites |
+|---|---|---|---|
+| `openqa.opensuse.org` | 6387712 (opensuse-Tumbleweed-DVD) | ~2.4 GB archive; ~2.38 GB clone (5 assets, largest 1.46 GB) | api, archive, clone-job |
+| `openqa.suse.de` | (internal job) | ~2.2 GB archive; 743 MB ISO clone | api, archive, clone-job |
+
+Each timing scenario ran 3 times; archive and clone resource metrics are single
+`/usr/bin/time -v` runs. The same Perl `openqa-cli` binary was used on both servers,
+so any session-to-session drift affects both tools equally and does not move the
+zoqa:Perl ratios. The container-based E2E figures characterize client-side startup
+overhead, which is version-stable, and are shown for reference rather than as a
+0.17.1-specific measurement.

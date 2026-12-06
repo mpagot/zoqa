@@ -25,26 +25,26 @@ AFL++'s LLVM mode requires `llvm-config`, `clang`, and `lld` matching the **same
 
 > [!IMPORTANT]
 > **LLVM Version Parity Requirement:** Zig emits LLVM bitcode using its bundled LLVM library
-> (`zig cc --version | head -n 1`, e.g., LLVM 20 for Zig 0.15.2).
+> (`zig cc --version | head -n 1`, e.g., LLVM 22 for Zig 0.17.1).
 > `afl-cc` then parses and instruments that bitcode using the host's LLVM installation.
-> If host LLVM and Zig LLVM major versions mismatch (for instance, an LLVM 23 `afl-cc` reading LLVM 20 bitcode),
+> If host LLVM and Zig LLVM major versions mismatch (for instance, an LLVM 21 `afl-cc` reading LLVM 22 bitcode),
 > bitcode instructions can be silently corrupted (e.g. unsigned integer range comparisons
 > being miscompiled into impossible checks, triggering false `@intCast` panics).
 
 Check the bundled LLVM major version:
 ```sh
 zig cc --version | head -n 1
-# e.g., clang version 20.1.2 ... -> LLVM major version 20
+# e.g., clang version 22.1.8 ... -> LLVM major version 22
 ```
 
 Install matching development packages and compiler tools:
 
 ```sh
-# openSUSE / Tumbleweed (for Zig 0.15.2 / LLVM 20)
-sudo zypper install gcc gcc-c++ make llvm20-devel clang20 lld20 kcov
+# openSUSE / Tumbleweed (for Zig 0.17.1 / LLVM 22)
+sudo zypper install gcc gcc-c++ make llvm22-devel clang22 lld22 kcov
 
-# Debian / Ubuntu (for LLVM 20)
-sudo apt install gcc g++ make llvm-20-dev clang-20 lld-20 kcov
+# Debian / Ubuntu (for LLVM 22)
+sudo apt install gcc g++ make llvm-22-dev clang-22 lld-22 kcov
 
 # Recommended (optional - improves AFL++ performance)
 sudo zypper install zlib-devel diffutils  # or apt install zlib1g-dev diffutils
@@ -84,7 +84,7 @@ make fuzz-afl-build UPDATE=1
 Alternatively, you can build manually by specifying `LLVM_CONFIG`:
 
 ```sh
-LLVM_CONFIG=llvm-config-20 make source-only -j$(nproc) -C vendor/aflplusplus
+LLVM_CONFIG=llvm-config-22 make source-only -j$(nproc) -C vendor/aflplusplus
 # Produces: vendor/aflplusplus/afl-fuzz, vendor/aflplusplus/afl-cc, ...
 ```
 
@@ -335,7 +335,7 @@ panics to watch for:
 > [!WARNING]
 > **False Crashes from LLVM Bitcode Version Mismatch:**
 > If a crash triggers immediately on every execution with `integer cast truncated bits` (e.g., inside `@as(u64, @intCast(timestamp))` in `std.time.nanoTimestamp()` or 128-bit integer casting), check your compiler versions.
-> When Zig emits LLVM 20 bitcode and AFL++ was built against LLVM 21+, LLVM's bitcode reader can misinterpret integer comparison attributes (such as `samesign` flags on `icmp`), turning valid safety range checks into constant-false traps that panic unconditionally.
+> When Zig's bundled LLVM major differs from AFL++'s (for example, an LLVM 21 `afl-cc` reading LLVM 22 bitcode), LLVM's bitcode reader can misinterpret integer comparison attributes (such as `samesign` flags on `icmp`), turning valid safety range checks into constant-false traps that panic unconditionally.
 > Run `make fuzz-afl-build` to recompile AFL++ with matching LLVM development headers.
 
 For `integer overflow` in particular, watch out for Zig's peer-type

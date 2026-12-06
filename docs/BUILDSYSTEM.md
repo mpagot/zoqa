@@ -211,6 +211,11 @@ CI calls `make` wherever the runner has it, so CI runs the same commands as the
 pre-PR checklist. It calls `zig build` directly only in jobs that must run where
 make is not installed (Windows) or that need per-target flags.
 
+The release workflow is the standing instance of that exception: it
+cross-compiles every target from one host (`-Dtarget=${{ matrix.target }}`),
+which no make target expresses, and pins the shipped optimize mode to
+`ReleaseSafe` ([ADR 0005](adr/0005-release-builds-use-releasesafe.md)).
+
 CI never calls a `tests/**/*.sh` script directly; it goes through make. The Zig
 version comes from `minimum_zig_version` in `build.zig.zon` (read by
 `mlugg/setup-zig`), so `.tool-versions` and `build.zig.zon` are the only places that

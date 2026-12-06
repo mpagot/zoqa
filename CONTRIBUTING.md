@@ -4,7 +4,7 @@
 
 ### Prerequisites
 
-- Zig 0.15.2 (pinned in `.tool-versions`)
+- Zig 0.17.1 (pinned in `.tool-versions`)
 - Podman (for E2E tests)
 - shellcheck (for e2e lint)
 

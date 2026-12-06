@@ -9,11 +9,18 @@ set -eo pipefail
 # shellcheck source=lib.sh source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-BIG_FILE_REL="hdd/publiccloud_tools_0103.qcow2"
-SMALL_FILE_REL="testresults/ulogs/test_cluster-hana0-hdb_hdblcm_install.tar.gz"
+# Benchmark target files, overridable per job/instance. Defaults are pinned
+# to osd job 6387712 (opensuse-Tumbleweed-DVD Build20261204,
+# boot_to_snapshot@uefi). BIG must live under the job's hdd/ assets;
+# SMALL must be a result file served by /tests/<id>/file/.
+BIG_ASSET="${ARCHIVE_BIG_ASSET:-opensuse-Tumbleweed-x86_64-20261204-textmode@uefi.qcow2}"
+SMALL_FILE="${ARCHIVE_SMALL_FILE:-autoinst-log.txt}"
 
-BIG_URL="$HOST/tests/$JOB_ID/asset/hdd/publiccloud_tools_0103.qcow2"
-SMALL_URL="$HOST/tests/$JOB_ID/file/test_cluster-hana0-hdb_hdblcm_install.tar.gz"
+BIG_FILE_REL="hdd/$BIG_ASSET"
+SMALL_FILE_REL="testresults/$SMALL_FILE"
+
+BIG_URL="$HOST/tests/$JOB_ID/asset/hdd/$BIG_ASSET"
+SMALL_URL="$HOST/tests/$JOB_ID/file/$SMALL_FILE"
 
 TEMP_DIR="$PWD/test_archive_dir"
 
