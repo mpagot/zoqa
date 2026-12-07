@@ -356,10 +356,14 @@ fn setupFuzzing(
     cmplog: bool,
     targets: []const []const u8,
 ) void {
-    const afl = b.lazyImport(@This(), "afl_kit") orelse return;
     // Path to AFL++ source tree (for afl.c + afl-compiler-rt.o). Overridable
     // via -Dfuzz_afl_dir=<path>, mirroring the AFL_DIR env var in build.sh.
+    // Register it before the lazy import: on a cold package cache
+    // lazyImport returns null, and an undeclared -D option would be
+    // rejected as "invalid option" before the build runner fetches afl_kit.
     const afl_dir = b.option([]const u8, "fuzz_afl_dir", "path to AFL++ source tree (default: vendor/aflplusplus)") orelse "vendor/aflplusplus";
+    // null = not fetched yet; the build runner fetches it and re-runs build.zig.
+    const afl = b.lazyImport(@This(), "afl_kit") orelse return;
 
     const lib_mod = b.modules.get("zoqa").?;
 
